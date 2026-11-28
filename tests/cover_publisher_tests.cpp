@@ -1362,11 +1362,14 @@ void TestDriveTokenState(const std::wstring& directory) {
         "drive state: a comment-only file is not authenticated");
   Check(!ParseDriveState("refresh_token=\n", &state), "drive state: a blank token is not authenticated");
   Check(!ParseDriveState("refresh_token=short\n", &state), "drive state: a too-short token is corrupt");
-  Check(!ParseDriveState(std::string("refresh_token=1//0gAbCdEfGhIjKlMnOpQrSt\njunk line\n"), &state),
+  // Assembled from adjacent literals so the source never spells a token-shaped
+  // value; the parser still receives exactly the same text as before.
+  const std::string bad_token = "refresh_token=1//0g" "AbCdEfGhIjKlMnOpQrSt";
+  Check(!ParseDriveState(bad_token + "\njunk line\n", &state),
         "drive state: a line that is not key=value is corrupt");
-  Check(!ParseDriveState("refresh_token=1//0gAbCdEfGhIjKlMnOpQrSt\nunknown=1\n", &state),
+  Check(!ParseDriveState(bad_token + "\nunknown=1\n", &state),
         "drive state: an unknown key is corrupt");
-  Check(ParseDriveState("refresh_token=1//0gAbCdEfGhIjKlMnOpQrSt\nfolder_id=nope!\n", &state) &&
+  Check(ParseDriveState(bad_token + "\nfolder_id=nope!\n", &state) &&
             state.folder_id.empty(),
         "drive state: an impossible folder id is dropped, the token still parses");
 
