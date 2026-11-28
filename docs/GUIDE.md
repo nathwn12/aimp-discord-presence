@@ -62,7 +62,7 @@ Nothing is installed system-wide, no service runs, and there is no settings wind
 
 Build output (if you build it yourself):
 
-```
+```text
 output\Release\aimp_discordPresence\x64\aimp_discordPresence.dll
 ```
 
@@ -70,7 +70,7 @@ On a **standard AIMP install** the installer places the plugin in a per-plugin s
 AIMP's `Plugins` folder. That layout is AIMP's, not something this repository defines — if the
 folder is not where this path says, find your own `Plugins` folder and use it:
 
-```
+```text
 <AIMP install directory>\Plugins\aimp_discordPresence\aimp_discordPresence.dll
 ```
 
@@ -307,7 +307,7 @@ a browser again for ten minutes; the cover falls to the next host in the chain m
 
 The plugin creates the folder itself, on the first successful publish, in the root of your Drive:
 
-```
+```text
 My Drive/
 └── aimp-covers/
     └── <sha256-of-uploaded-bytes>.jpg

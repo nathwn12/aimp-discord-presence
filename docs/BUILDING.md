@@ -5,6 +5,7 @@ you need, how to install a release or build from source, every configuration
 key, and what to try when the presence does not appear.
 
 ## Requirements
+
 - **Windows** (64-bit).
 - The **Discord desktop client**, running. The plugin talks to Discord locally; it
   does not work with the browser-only version.
@@ -59,7 +60,7 @@ cmake --build build --config Release
 
 The built plugin lands at:
 
-```
+```text
 output/Release/aimp_discordPresence/x64/aimp_discordPresence.dll
 ```
 

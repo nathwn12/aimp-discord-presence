@@ -3,7 +3,7 @@
 <p align="center"><strong>Show what AIMP is playing as a Discord Rich Presence, with the artist, track and matched album art.</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/platform-windows--64bit-2b3137?logo=windows&logoColor=white" alt="Platform" />
+  <img src="https://img.shields.io/badge/platform-Windows--64bit-2b3137?logo=Windows&logoColor=white" alt="Platform" />
 </p>
 
 <p align="center">
@@ -11,10 +11,10 @@
 </p>
 
 <p align="center">
-  <img src=".github/screenshots/1.png" width="190" alt="Presence with artwork and playback time." />
-  <img src=".github/screenshots/2.png" width="190" alt="Presence with the track and artist line." />
-  <img src=".github/screenshots/3.png" width="190" alt="Presence without a matched artwork." />
-  <img src=".github/screenshots/4.png" width="190" alt="Presence paused." />
+  <img src="docs/screenshots/1.png" width="190" alt="Presence with artwork and playback time." />
+  <img src="docs/screenshots/2.png" width="190" alt="Presence with the track and artist line." />
+  <img src="docs/screenshots/3.png" width="190" alt="Presence without a matched artwork." />
+  <img src="docs/screenshots/4.png" width="190" alt="Presence paused." />
 </p>
 
 ## Why AIMP Discord Presence
