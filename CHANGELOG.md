@@ -3,8 +3,12 @@
 ## [2.2.1] - 2026-11-17
 
 The published AIMP x64 plugin: the artist, track, playback state and matched
-artwork on a Discord profile, configured through AIMP's ini file. The shipped
-version is stamped from src/product.version; the release tag is v2.2.1.
+artwork on a Discord profile, configured through AIMP's ini file. The version
+identity is 2.2.1, stamped from src/product.version (the sole source) and
+marked by the v2.2.1 Git tag. The downloadable release is the existing GitHub
+Release published under the legacy tag aimp-discord-presence, which resolves
+to the same commit; published tags and release assets are immutable and are
+not renamed or republished.
 
 ### Changed
 
