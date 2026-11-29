@@ -93,6 +93,6 @@ CI builds Win32 and x64 on pushes to main and PRs into main, then runs the CTest
 - [Releases](https://github.com/nathwn12/aimp-discord-presence/releases)
 - [Full setup and keys](docs/GUIDE.md)
 - [Build from source](docs/BUILDING.md)
-- [Exle/aimp-discord-presence](https://github.com/Exle/aimp-discord-presence)
+- Fork of [Exle/aimp-discord-presence](https://github.com/Exle/aimp-discord-presence); its MIT notice is preserved in LICENSE.
 
 <p align="center"><sub>Built by nathwn12</sub></p>
