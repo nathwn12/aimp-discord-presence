@@ -86,14 +86,14 @@ Invoke-Phase 'test' {
         "/I$(Join-Path $Repo 'lib\aimp-glue')" `
         (Join-Path $Repo 'tests\cover_publisher_tests.cpp') `
         (Join-Path $Repo 'src\album_art.cpp') `
-        "/Fo$TestDir\\" "/Fe$TestExe" /link winhttp.lib
+        "/Fo$TestDir\\" "/Fe$TestExe" /link winhttp.lib user32.lib
       Assert-Ok 'cl (test build)'
     }
     if ((-not (Test-Path $ArtTestExe)) -or ((Get-Item $ArtTestExe).LastWriteTime -lt $newestArt)) {
       & cl /nologo /std:c++17 /W4 /WX /EHsc `
         (Join-Path $Repo 'tests\album_art_tests.cpp') `
         (Join-Path $Repo 'src\album_art.cpp') `
-        "/Fo$TestDir\\" "/Fe$ArtTestExe" /link winhttp.lib
+        "/Fo$TestDir\\" "/Fe$ArtTestExe" /link winhttp.lib user32.lib
       Assert-Ok 'cl (album_art test build)'
     }
   } else {

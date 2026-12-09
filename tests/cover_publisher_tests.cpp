@@ -1075,6 +1075,46 @@ void TestCompressionPreparation() {
   Check(!fallback.reencoded, "undecodable input is not re-encoded");
   Check(fallback.bytes == garbage, "undecodable input falls back to the original bytes");
   Check(fallback.note.find("wic-failed=") != std::string::npos, "fallback note names the WIC failure");
+
+  CoverPublisher::PreparedArt oversized_art;
+  oversized_art.width = 20000;
+  oversized_art.height = 10000;
+  oversized_art.sha256Hex = std::string(64, 'a');
+  const auto png_header = [](uint32_t width, uint32_t height) {
+    return std::vector<unsigned char>{
+        0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+        static_cast<unsigned char>((width >> 24) & 0xff),
+        static_cast<unsigned char>((width >> 16) & 0xff),
+        static_cast<unsigned char>((width >> 8) & 0xff),
+        static_cast<unsigned char>(width & 0xff),
+        static_cast<unsigned char>((height >> 24) & 0xff),
+        static_cast<unsigned char>((height >> 16) & 0xff),
+        static_cast<unsigned char>((height >> 8) & 0xff),
+        static_cast<unsigned char>(height & 0xff)};
+  };
+  const std::vector<unsigned char> oversized_png = png_header(20000, 10000);
+  const PreparedImage capped =
+      PrepareImageForUploadImpl(oversized_png, "image/png", &oversized_art);
+  Check(capped.pixel_cap_exceeded, "pixel cap: verified 20000x10000 (>100MP) header is rejected");
+  Check(capped.bytes.empty(), "pixel cap: the rejected image carries no upload bytes");
+  Check(capped.note.find("mode=pixel-cap-exceeded") != std::string::npos,
+        "pixel cap: the note names the pixel cap");
+
+  const std::vector<unsigned char> tiny_png = EncodeTestPng(2, 2, false);
+  Check(!tiny_png.empty(), "pixel cap mismatch: fixture encodes a 2x2 png");
+  const PreparedImage mismatched =
+      PrepareImageForUploadImpl(tiny_png, "image/png", &oversized_art);
+  Check(!mismatched.pixel_cap_exceeded,
+        "pixel cap mismatch: an unverified descriptor is not honored");
+  Check(!mismatched.reencoded && mismatched.bytes == tiny_png,
+        "pixel cap mismatch: the small image takes the legacy small path unchanged");
+  Check(mismatched.note.find("mode=pixel-cap-exceeded") == std::string::npos &&
+            mismatched.note.find("dims=2x2->2x2") != std::string::npos &&
+            mismatched.note.find("mode=original") != std::string::npos,
+        "pixel cap mismatch: the note records the actual 2x2 image, not the descriptor");
+  Check(UploadCacheKey(mismatched) == Sha256Hex(tiny_png) &&
+            UploadCacheKey(mismatched) != oversized_art.sha256Hex,
+        "pixel cap mismatch: the cache key hashes the actual bytes, never the descriptor sha");
 }
 
 
@@ -1189,6 +1229,36 @@ void TestSidecarSelection() {
   Check(track.find(L"ED 09 - Shinkokyuu.flac") != std::wstring::npos &&
             LocalArt::PickBestSidecarName(Names({L"track.flac"})).empty(),
         "sidecar regression: the named failing case has no image in its own folder");
+}
+
+
+void TestSidecarByteCap() {
+  wchar_t temp_path[MAX_PATH] = {};
+  const DWORD temp_length = GetTempPathW(MAX_PATH, temp_path);
+  Check(temp_length != 0 && temp_length < MAX_PATH,
+        "sidecar byte cap: the temp directory is available");
+  if (temp_length == 0 || temp_length >= MAX_PATH) {
+    return;
+  }
+  const std::wstring path =
+      std::wstring(temp_path, temp_length) + L"aimp_sidecar_cap_test.bin";
+  DeleteFileW(path.c_str());
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  Check(file != INVALID_HANDLE_VALUE, "sidecar byte cap: the oversized fixture is created");
+  if (file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  LARGE_INTEGER seek = {};
+  seek.QuadPart = 20LL * 1024 * 1024 + 1;
+  const bool sought = SetFilePointerEx(file, seek, nullptr, FILE_BEGIN) != FALSE;
+  const bool extended = SetEndOfFile(file) != FALSE;
+  CloseHandle(file);
+  Check(sought && extended, "sidecar byte cap: the fixture is seek-created over 20 MiB");
+  const LocalArt::Result oversized = LocalArt::LoadSidecarBytes(path);
+  Check(!oversized.found && oversized.bytes.empty() && oversized.size == 0,
+        "sidecar byte cap: a sidecar over 20 MiB is rejected");
+  DeleteFileW(path.c_str());
 }
 
 
@@ -1395,6 +1465,36 @@ void TestDriveTokenState(const std::wstring& directory) {
   Check(LoadDriveState(utf8_path, &loaded) && loaded.refresh_token == original.refresh_token &&
             loaded.folder_id == original.folder_id,
         "drive state: the sidecar reads back through the real file path");
+
+  const std::wstring legacy_path = directory + L"\\drive-token-legacy.txt";
+  DeleteFileW(legacy_path.c_str());
+  {
+    HANDLE file = CreateFileW(legacy_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "drive state: the legacy plaintext fixture is created");
+    if (file != INVALID_HANDLE_VALUE) {
+      const std::string plain = FormatDriveStatePlain(original);
+      DWORD written = 0;
+      WriteFile(file, plain.data(), static_cast<DWORD>(plain.size()), &written, nullptr);
+      CloseHandle(file);
+    }
+  }
+  Check(LoadDriveState(Utils::ToString(legacy_path), &loaded) &&
+            loaded.refresh_token == original.refresh_token &&
+            loaded.folder_id == original.folder_id,
+        "drive state: a legacy plaintext sidecar loads");
+  std::string rewritten;
+  Check(ReadWholeFile(Utils::ToString(legacy_path), &rewritten),
+        "drive state: the sidecar is readable after the legacy load");
+  Check(rewritten.compare(0, 9, "dpapi-v1:") == 0,
+        "drive state: a legacy sidecar is rewritten wrapped after one load");
+  Check(rewritten.find(original.refresh_token) == std::string::npos,
+        "drive state: the wrapped sidecar bytes do not contain the plaintext token");
+  Check(LoadDriveState(Utils::ToString(legacy_path), &loaded) &&
+            loaded.refresh_token == original.refresh_token &&
+            loaded.folder_id == original.folder_id,
+        "drive state: the wrapped sidecar round-trips the original token");
+  DeleteFileW(legacy_path.c_str());
 
   const std::wstring corrupt_path = directory + L"\\drive-token-corrupt.txt";
   {
@@ -2264,6 +2364,7 @@ int main(int argc, char** argv) {
   TestCompressionPlan();
   TestCompressionPreparation();
   TestSidecarSelection();
+  TestSidecarByteCap();
   TestCache(directory);
   TestCachedUrlPlan();
   TestDrivePkce();

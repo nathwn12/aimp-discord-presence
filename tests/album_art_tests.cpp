@@ -281,6 +281,42 @@ void TestGuards() {
         "itunes song guard accepts artist + title with an album");
   Check(!AlbumArt::ItunesSongResultMatches(song_ok, "Massive Attack", "Angel"),
         "itunes song guard rejects a different title");
+
+  const std::string cjk_artist = "\xE5\x91\xA8\xE6\x9D\xB0\xE5\x80\xAB";
+  const std::string cjk_album = "\xE8\x91\x89\xE6\x83\xA0\xE7\xBE\x8E";
+  const std::string cjk_body =
+      "{\"data\":[{\"title\":\"" + cjk_album +
+      "\",\"artist\":{\"name\":\"" + cjk_artist +
+      "\"},\"cover_xl\":\"https://cdn-images.dzcdn.net/images/cover/a/600x600-000000-80-0-0.jpg\"}]}";
+  Check(AlbumArt::SearchResultMatches(cjk_body, AlbumArt::Provider::kDeezer, cjk_artist,
+                                      cjk_album),
+        "unicode guard accepts an exact CJK artist and album");
+
+  const std::string cyrillic_upper_artist = "\xD0\x9A\xD0\x98\xD0\x9D\xD0\x9E";
+  const std::string cyrillic_upper_album = "\xD0\x97\xD0\x92\xD0\x95\xD0\x97\xD0\x94\xD0\x90";
+  const std::string cyrillic_lower_artist = "\xD0\xBA\xD0\xB8\xD0\xBD\xD0\xBE";
+  const std::string cyrillic_lower_album = "\xD0\xB7\xD0\xB2\xD0\xB5\xD0\xB7\xD0\xB4\xD0\xB0";
+  const std::string cyrillic_body =
+      "{\"data\":[{\"title\":\"" + cyrillic_lower_album +
+      "\",\"artist\":{\"name\":\"" + cyrillic_lower_artist +
+      "\"},\"cover_xl\":\"https://cdn-images.dzcdn.net/images/cover/a/600x600-000000-80-0-0.jpg\"}]}";
+  Check(AlbumArt::SearchResultMatches(cyrillic_body, AlbumArt::Provider::kDeezer,
+                                      cyrillic_upper_artist, cyrillic_upper_album),
+        "unicode guard folds Cyrillic case for artist and album");
+
+  const std::string arabic_artist = "\xD9\x81\xD9\x8A\xD8\xB1\xD9\x88\xD8\xB2";
+  const std::string arabic_album = "\xD8\xA8\xD9\x8A\xD8\xB1\xD9\x88\xD8\xAA";
+  const std::string arabic_other_artist = "\xD8\xB5\xD8\xA8\xD8\xA7\xD8\xAD";
+  const std::string arabic_body =
+      "{\"data\":[{\"title\":\"" + arabic_album +
+      "\",\"artist\":{\"name\":\"" + arabic_artist +
+      "\"},\"cover_xl\":\"https://cdn-images.dzcdn.net/images/cover/a/600x600-000000-80-0-0.jpg\"}]}";
+  Check(AlbumArt::SearchResultMatches(arabic_body, AlbumArt::Provider::kDeezer, arabic_artist,
+                                      arabic_album),
+        "unicode guard accepts an exact Arabic artist and album");
+  Check(!AlbumArt::SearchResultMatches(arabic_body, AlbumArt::Provider::kDeezer,
+                                       arabic_other_artist, arabic_album),
+        "unicode guard rejects an Arabic album by a different artist");
 }
 
 

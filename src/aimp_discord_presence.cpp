@@ -195,17 +195,38 @@ bool AimpDiscordPresence::Load() {
   CoverPublisher::SetLogger(&PublisherLogTrampoline);
   CoverPublisher::LogHostConfiguration();
 
+  {
+    std::lock_guard<std::mutex> lock(cover_mutex_);
+    cover_stopping_ = false;
+    cover_has_request_ = false;
+    cover_request_hash_.clear();
+    cover_request_mime_.clear();
+    cover_request_bytes_.clear();
+    cover_request_width_ = 0;
+    cover_request_height_ = 0;
+    cover_inflight_hash_.clear();
+    cover_result_ready_ = false;
+    cover_result_ok_ = false;
+    cover_result_hash_.clear();
+    cover_result_url_.clear();
+    cover_result_reason_.clear();
+    cover_result_detail_.clear();
+    cover_result_host_.clear();
+  }
+  local_art_key_.clear();
+  local_cover_sha_.clear();
   cover_worker_ = std::thread(&AimpDiscordPresence::CoverWorkerMain, this);
 
   StartThrottleWorker();
 
-  album_art_.SetCallback(
+  album_art_.reset(new AlbumArt::Resolver());
+  album_art_->SetCallback(
       [this](const std::string& artist, const std::string& album,
              const std::string& file_path, const std::string& url) {
         ApplyResolvedArtwork(artist, album, file_path, url);
       });
-  album_art_.SetLogger([this](const std::string& line) { LogCover(line); });
-  album_art_.SetOnlineEnabled(settings.use_albumart_online);
+  album_art_->SetLogger([this](const std::string& line) { LogCover(line); });
+  album_art_->SetOnlineEnabled(settings.use_albumart_online);
 
   client_->EnsureConnected();
   RefreshPresence(true);
@@ -287,7 +308,9 @@ bool AimpDiscordPresence::Unload() {
   CoverPublisher::CancelDriveConsent();
   StopCoverWorker();
 
-  album_art_.Shutdown();
+  if (album_art_) {
+    album_art_->Shutdown();
+  }
 
   ClearPresenceBeforeStop();
   StopThrottleWorker();
@@ -320,6 +343,11 @@ void AimpDiscordPresence::OnPlayerState(DWORD, int param1) {
 
   paused_ = (param1 == kPlayerStatePaused);
   RefreshPresence(true);
+  EvaluatePendingArtworkGate();
+  if (param1 == kPlayerStatePaused && update_gate_.HasPending()) {
+    update_gate_.OnDefinitiveMiss(MonotonicMillisNow());
+    SendActivity();
+  }
 }
 
 void AimpDiscordPresence::OnStreamStartSubtrack() {
@@ -328,33 +356,7 @@ void AimpDiscordPresence::OnStreamStartSubtrack() {
   RefreshPresence(true);
 }
 
-void AimpDiscordPresence::OnPropertyValue(DWORD, int param1) {
-  if (param1 != Aimp::Messages::Properties::Player::kPosition) {
-    return;
-  }
-
-  Aimp::Player::Service::Player player;
-  if (player.State() != kPlayerStatePlaying) {
-    return;
-  }
-
-  const TrackInfo info = ReadTrackInfo();
-  if (info.key != track_key_) {
-    RefreshPresence(true);
-    return;
-  }
-
-  if (sent_at_seconds_.load(std::memory_order_relaxed) != 0) {
-    const double elapsed = static_cast<double>(
-        UnixSecondsNow() - sent_at_seconds_.load(std::memory_order_relaxed));
-    if (std::fabs(player.Position() -
-                  (sent_position_.load(std::memory_order_relaxed) + elapsed)) >
-        kSeekDriftSeconds) {
-      RefreshPresence(false);
-      return;
-    }
-  }
-
+void AimpDiscordPresence::EvaluatePendingArtworkGate() {
   const bool artwork_applied = ApplyPendingArtwork();
   const uint64_t now_ms = MonotonicMillisNow();
   if (update_gate_.HasPending()) {
@@ -377,32 +379,46 @@ void AimpDiscordPresence::OnPropertyValue(DWORD, int param1) {
   }
 }
 
-void AimpDiscordPresence::OnPlayerUpdatePosition() {
-  Aimp::Player::Service::Player player;
-  if (player.State() != kPlayerStatePlaying) {
+void AimpDiscordPresence::OnPropertyValue(DWORD, int param1) {
+  if (param1 != Aimp::Messages::Properties::Player::kPosition) {
     return;
   }
 
-  const bool artwork_applied = ApplyPendingArtwork();
-  const uint64_t now_ms = MonotonicMillisNow();
-  if (update_gate_.HasPending()) {
-    PresenceUpdateGate::Decision release;
-    if (artwork_applied) {
-      release = update_gate_.OnArtworkReady(now_ms);
-    } else if (!HasPendingCoverSource()) {
-      release = update_gate_.OnDefinitiveMiss(now_ms);
-    } else {
-      release = update_gate_.OnTick(now_ms);
-    }
-    if (release == PresenceUpdateGate::Decision::Send) {
-      SendActivity();
-    }
+  Aimp::Player::Service::Player player;
+  const int state = player.State();
+  if (state == kPlayerStateStopped) {
     return;
   }
-  if (artwork_applied) {
-    update_gate_.NoteLateCover(now_ms);
-    SendActivity();
+
+  if (state == kPlayerStatePlaying) {
+    const TrackInfo info = ReadTrackInfo();
+    if (info.key != track_key_) {
+      RefreshPresence(true);
+      return;
+    }
+
+    if (sent_at_seconds_.load(std::memory_order_relaxed) != 0) {
+      const double elapsed = static_cast<double>(
+          UnixSecondsNow() - sent_at_seconds_.load(std::memory_order_relaxed));
+      if (std::fabs(player.Position() -
+                    (sent_position_.load(std::memory_order_relaxed) + elapsed)) >
+          kSeekDriftSeconds) {
+        RefreshPresence(false);
+        return;
+      }
+    }
   }
+
+  EvaluatePendingArtworkGate();
+}
+
+void AimpDiscordPresence::OnPlayerUpdatePosition() {
+  Aimp::Player::Service::Player player;
+  if (player.State() == kPlayerStateStopped) {
+    return;
+  }
+
+  EvaluatePendingArtworkGate();
 }
 
 AimpDiscordPresence::TrackInfo AimpDiscordPresence::ReadTrackInfo() {
@@ -439,19 +455,22 @@ void AimpDiscordPresence::RefreshPresence(bool request_artwork) {
 
   bool local_art_found = false;
   bool local_published = false;
-  if (request_artwork && info.key != local_art_key_) {
-    local_art_key_ = info.key;
+  const std::string dedup_key = info.key + "\n" + info.file;
+  if (request_artwork && dedup_key != local_art_key_) {
     local_cover_sha_.clear();
     if (!info.is_url) {
       LocalArt::Result art =
           ExtractLocalArt(info, settings.use_albumart && settings.local_cover);
       if (art.found) {
+        local_art_key_ = dedup_key;
         local_art_found = true;
         local_cover_sha_ = art.sha256_hex;
         MaybePublishLocalCover(info, std::move(art));
         std::lock_guard<std::mutex> lock(presence_mutex_);
         local_published = !local_cover_url_.empty();
       }
+    } else {
+      local_art_key_ = dedup_key;
     }
   }
 
@@ -471,7 +490,7 @@ void AimpDiscordPresence::RefreshPresence(bool request_artwork) {
     if (PresenceLayout::ShouldRequestOnlineForTrack(
             settings.use_albumart, settings.use_albumart_online, info.artist,
             local_art_found, local_published)) {
-      album_art_.Request(info.artist, info.album, info.file, info.title);
+      album_art_->Request(info.artist, info.album, info.file, info.title);
       online_requested_ = true;
     } else {
       std::lock_guard<std::mutex> lock(presence_mutex_);
@@ -738,6 +757,8 @@ void AimpDiscordPresence::MaybePublishLocalCover(const TrackInfo& info,
     }
     cover_request_hash_ = hash;
     cover_request_mime_ = mime;
+    cover_request_width_ = art.width > 0 ? static_cast<uint64_t>(art.width) : 0;
+    cover_request_height_ = art.height > 0 ? static_cast<uint64_t>(art.height) : 0;
     cover_request_bytes_ = std::move(art.bytes);
     cover_inflight_hash_ = hash;
     cover_has_request_ = true;
@@ -753,6 +774,8 @@ void AimpDiscordPresence::CoverWorkerMain() {
     std::string hash;
     std::string mime;
     std::vector<unsigned char> bytes;
+    uint64_t width = 0;
+    uint64_t height = 0;
     {
       std::unique_lock<std::mutex> lock(cover_mutex_);
       cover_wake_.wait(lock, [this] { return cover_stopping_ || cover_has_request_; });
@@ -762,14 +785,23 @@ void AimpDiscordPresence::CoverWorkerMain() {
       hash = std::move(cover_request_hash_);
       mime = std::move(cover_request_mime_);
       bytes = std::move(cover_request_bytes_);
+      width = cover_request_width_;
+      height = cover_request_height_;
       cover_request_hash_.clear();
       cover_request_mime_.clear();
       cover_request_bytes_.clear();
+      cover_request_width_ = 0;
+      cover_request_height_ = 0;
       cover_has_request_ = false;
     }
 
-    const CoverPublisher::Result result = CoverPublisher::Publish(bytes, mime.c_str());
-    std::vector<unsigned char>().swap(bytes);
+    CoverPublisher::PreparedArt prepared;
+    prepared.bytes = std::move(bytes);
+    prepared.width = width;
+    prepared.height = height;
+    prepared.sha256Hex = hash;
+    const CoverPublisher::Result result =
+        CoverPublisher::Publish(prepared.bytes, mime.c_str(), std::move(prepared));
 
     {
       std::lock_guard<std::mutex> lock(cover_mutex_);
