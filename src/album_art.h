@@ -27,10 +27,13 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace AlbumArt {
 
@@ -171,6 +174,14 @@ bool ItunesSongResultMatches(const std::string& body, const std::string& artist,
                              const std::string& track);
 
 
+struct ProviderControl {
+  std::mutex mutex;
+  std::condition_variable cv;
+  int active_tasks = 0;
+  int active_reapers = 0;
+  std::atomic<bool> sealed{false};
+};
+
 class Resolver {
  public:
   // `file_path` is the caller's identity discriminator (see BuildAlbumKey),
@@ -230,7 +241,17 @@ class Resolver {
  private:
   void WorkerMain();
   std::string LookupUncached(const std::string& artist, const std::string& album,
-                             const std::string& track, bool* definitive);
+                             const std::string& track, bool* definitive,
+                             uint64_t generation);
+  std::string LookupWithGeneration(const std::string& artist, const std::string& album,
+                                   const std::string& file_path, const std::string& track,
+                                   uint64_t generation);
+  std::string LookupFromProviderInternal(Provider provider, const std::string& artist,
+                                         const std::string& album, bool* answered,
+                                         uint64_t generation);
+  std::string ResolveAlbumTitleInternal(const std::string& artist, const std::string& track,
+                                        uint64_t generation);
+  bool GenerationCurrent(uint64_t generation);
   void Log(const std::string& line);
   void LogOutcome(const std::string& artist, const std::string& album,
                   const std::string& url);
@@ -262,6 +283,18 @@ class Resolver {
   std::mutex gate_mutex_;
   std::chrono::steady_clock::time_point last_musicbrainz_request_{};
   std::chrono::steady_clock::time_point last_discogs_request_{};
+
+  struct ReapEntry {
+    ReapEntry(std::thread value, std::shared_ptr<std::atomic<bool>> flag)
+        : thread(std::move(value)), done(std::move(flag)) {}
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  std::shared_ptr<ProviderControl> control_ = std::make_shared<ProviderControl>();
+  std::mutex reap_threads_mutex_;
+  std::vector<ReapEntry> reap_threads_;
+  std::mutex shutdown_mutex_;
 
   static constexpr size_t kMaxCacheEntries = 200;
 };
