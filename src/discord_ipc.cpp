@@ -34,7 +34,6 @@ constexpr size_t kMaxInboundBufferBytes = 2 * 1024 * 1024;
 constexpr DWORD kPipeReadChunk = 64 * 1024;
 
 constexpr DWORD kWriteTimeoutMilliseconds = 2000;
-constexpr DWORD kReadTimeoutMilliseconds = 1000;
 constexpr char kReplacementChar[] = "\xEF\xBF\xBD";  // U+FFFD
 
 int64_t NowMilliseconds() {
@@ -377,6 +376,87 @@ bool ParseUint32(const std::string& text, uint32_t* value) {
   return true;
 }
 
+bool IsValidReadyEndpoint(const std::string& endpoint) {
+  std::string lowered = endpoint;
+  for (char& current : lowered) {
+    if (static_cast<unsigned char>(current) < 0x20 || current == ' ') {
+      return false;
+    }
+    if (current >= 'A' && current <= 'Z') {
+      current = static_cast<char>(current + ('a' - 'A'));
+    }
+  }
+  std::string rest;
+  if (lowered.compare(0, 8, "https://") == 0) {
+    rest = lowered.substr(8);
+  } else if (lowered.compare(0, 2, "//") == 0) {
+    rest = lowered.substr(2);
+  } else {
+    return false;
+  }
+  if (rest.empty()) {
+    return false;
+  }
+  const size_t authority_end = rest.find_first_of("/?#");
+  const std::string authority = rest.substr(0, authority_end);
+  if (authority.empty() || authority.find('@') != std::string::npos ||
+      authority.find('\\') != std::string::npos) {
+    return false;
+  }
+  std::string host = authority;
+  const size_t colon = authority.find(':');
+  if (colon != std::string::npos) {
+    if (authority.find(':', colon + 1) != std::string::npos) {
+      return false;
+    }
+    const std::string port = authority.substr(colon + 1);
+    if (port.empty() || port.size() > 5) {
+      return false;
+    }
+    for (const char current : port) {
+      if (current < '0' || current > '9') {
+        return false;
+      }
+    }
+    host = authority.substr(0, colon);
+  }
+  if (host.empty() || host.front() == '.' || host.back() == '.' ||
+      host.find("..") != std::string::npos) {
+    return false;
+  }
+  for (const char current : host) {
+    const bool valid_char = (current >= 'a' && current <= 'z') ||
+                            (current >= '0' && current <= '9') || current == '-' || current == '.';
+    if (!valid_char) {
+      return false;
+    }
+  }
+  if (host == "discord.com" || host == "discordapp.com") {
+    return true;
+  }
+  const char* suffixes[] = {".discord.com", ".discordapp.com"};
+  for (const char* suffix : suffixes) {
+    const size_t suffix_length = std::string(suffix).size();
+    if (host.size() > suffix_length &&
+        host.compare(host.size() - suffix_length, suffix_length, suffix) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsValidReadyUserId(const std::string& user_id) {
+  if (user_id.empty() || user_id.size() > 20) {
+    return false;
+  }
+  for (const char current : user_id) {
+    if (current < '0' || current > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 std::string EscapeJsonString(const std::string& utf8) {
@@ -690,24 +770,34 @@ Session::Inbound Session::OnInbound(uint32_t opcode, const std::string& payload)
 
   if (result.evt == "READY" && (result.cmd.empty() || result.cmd == "DISPATCH")) {
     result.recognized = true;
-    result.ready = true;
     JsonFindRaw(payload, "v", &result.protocol_version);
 
+    bool endpoint_present = false;
+    bool user_present = false;
     std::string data;
     if (JsonFindObject(payload, "data", &data)) {
       std::string config;
       if (JsonFindObject(data, "config", &config)) {
-        JsonFindString(config, "api_endpoint", &result.endpoint);
+        endpoint_present = JsonFindString(config, "api_endpoint", &result.endpoint);
       }
       if (result.endpoint.empty()) {
-        JsonFindString(data, "api_endpoint", &result.endpoint);
+        endpoint_present =
+            JsonFindString(data, "api_endpoint", &result.endpoint) || endpoint_present;
       }
       std::string user;
       if (JsonFindObject(data, "user", &user)) {
-        JsonFindString(user, "id", &result.user_id);
+        user_present = JsonFindString(user, "id", &result.user_id);
       }
     }
 
+    if ((endpoint_present && !IsValidReadyEndpoint(result.endpoint)) ||
+        (user_present && !IsValidReadyUserId(result.user_id))) {
+      result.invalid_ready = true;
+      state_ = State::kIdle;
+      return result;
+    }
+
+    result.ready = true;
     endpoint_ = result.endpoint;
     protocol_version_ = result.protocol_version;
     state_ = State::kReady;
@@ -767,11 +857,23 @@ Session::Inbound Session::OnInbound(uint32_t opcode, const std::string& payload)
 Client::Client(const std::string& application_id)
     : application_id_(application_id),
       session_(application_id, static_cast<int64_t>(GetCurrentProcessId())) {
+  wake_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  read_overlapped_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   next_connect_attempt_ = Clock::now();
   worker_ = std::thread(&Client::WorkerMain, this);
 }
 
-Client::~Client() { Shutdown(); }
+Client::~Client() {
+  Shutdown();
+  if (wake_event_ != nullptr) {
+    CloseHandle(wake_event_);
+    wake_event_ = nullptr;
+  }
+  if (read_overlapped_.hEvent != nullptr) {
+    CloseHandle(read_overlapped_.hEvent);
+    read_overlapped_.hEvent = nullptr;
+  }
+}
 
 void Client::SetLogPath(const std::string& utf8_path) {
   {
@@ -825,6 +927,9 @@ bool Client::EnsureConnected() {
     next_connect_attempt_ = Clock::now();
   }
   wake_.notify_all();
+  if (wake_event_ != nullptr) {
+    SetEvent(wake_event_);
+  }
   return connected_.load();
 }
 
@@ -839,6 +944,9 @@ bool Client::SetActivity(const Activity& activity) {
     has_pending_ = true;
   }
   wake_.notify_all();
+  if (wake_event_ != nullptr) {
+    SetEvent(wake_event_);
+  }
   return true;
 }
 
@@ -853,10 +961,19 @@ void Client::Clear() {
     has_pending_ = true;
   }
   wake_.notify_all();
+  if (wake_event_ != nullptr) {
+    SetEvent(wake_event_);
+  }
 }
 
 void Client::Shutdown() {
-  stopping_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopping_.store(true);
+  }
+  if (wake_event_ != nullptr) {
+    SetEvent(wake_event_);
+  }
   wake_.notify_all();
 
   if (worker_.joinable()) {
@@ -879,7 +996,9 @@ bool Client::Connect() {
   next_starvation_log_ms_ = attempt_started_ms_ + kStarvationWarnSeconds * 1000;
   inbound_buffer_.clear();
 
-  for (int index = 0; index < 10; ++index) {
+  const int first_index = (next_pipe_index_ >= 0 && next_pipe_index_ < 10) ? next_pipe_index_ : 0;
+  for (int scanned = 0; scanned < 10; ++scanned) {
+    const int index = (first_index + scanned) % 10;
     const std::wstring pipe_name = std::wstring(kPipePrefix) + std::to_wstring(index);
     const HANDLE handle = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
                                       nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
@@ -896,6 +1015,11 @@ bool Client::Connect() {
       Log("connect pipe=discord-ipc-" + std::to_string(index) + " result=ok");
     }
     pipe_ = handle;
+    connected_pipe_index_ = index;
+    read_pending_ = false;
+    if (read_overlapped_.hEvent != nullptr) {
+      ResetEvent(read_overlapped_.hEvent);
+    }
     connected_now_ = true;
     connected_.store(true);
 
@@ -908,11 +1032,16 @@ bool Client::Connect() {
       CancelIoEx(pipe_, nullptr);
       CloseHandle(pipe_);
       pipe_ = INVALID_HANDLE_VALUE;
+      connected_pipe_index_ = -1;
+      read_pending_ = false;
       connected_now_ = false;
       connected_.store(false);
       continue;
     }
 
+    attempt_started_ms_ = NowMilliseconds();
+    last_inbound_ms_ = attempt_started_ms_;
+    next_starvation_log_ms_ = attempt_started_ms_ + kStarvationWarnSeconds * 1000;
     if (LoggingEnabled()) {
       Log("attached to pipe=discord-ipc-" + std::to_string(index) +
           "; awaiting READY before any SET_ACTIVITY");
@@ -920,20 +1049,29 @@ bool Client::Connect() {
     return true;
   }
 
+  next_pipe_index_ = 0;
   ScheduleReconnect("no discord-ipc pipe could be opened");
   return false;
 }
 
-void Client::Disconnect(const char* reason, unsigned long error) {
+void Client::Disconnect(const char* reason, unsigned long error, bool try_next_pipe) {
   const bool was_connected = connected_now_;
   const bool was_ready = session_.ready();
   const std::string endpoint = session_.endpoint();
 
   if (pipe_ != INVALID_HANDLE_VALUE) {
-    CancelIoEx(pipe_, nullptr);
+    if (read_pending_) {
+      CancelIoEx(pipe_, &read_overlapped_);
+      if (read_overlapped_.hEvent != nullptr) {
+        WaitForSingleObject(read_overlapped_.hEvent, INFINITE);
+      }
+    } else {
+      CancelIoEx(pipe_, nullptr);
+    }
     CloseHandle(pipe_);
     pipe_ = INVALID_HANDLE_VALUE;
   }
+  read_pending_ = false;
   inbound_buffer_.clear();
   session_.OnDisconnected();
   connected_now_ = false;
@@ -947,8 +1085,24 @@ void Client::Disconnect(const char* reason, unsigned long error) {
   }
 
   if (was_connected && !stopping_.load()) {
-    ScheduleReconnect(reason);
+    if (try_next_pipe && connected_pipe_index_ >= 0 && connected_pipe_index_ < 9) {
+      next_pipe_index_ = connected_pipe_index_ + 1;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        next_connect_attempt_ = Clock::now();
+      }
+      if (LoggingEnabled()) {
+        Log("retry scheduled immediately pipe=discord-ipc-" + std::to_string(next_pipe_index_) +
+            " reason=" + reason);
+      }
+    } else {
+      if (try_next_pipe) {
+        next_pipe_index_ = 0;
+      }
+      ScheduleReconnect(reason);
+    }
   }
+  connected_pipe_index_ = -1;
 }
 
 void Client::ScheduleReconnect(const char* reason) {
@@ -1010,7 +1164,7 @@ bool Client::WriteAll(const char* data, size_t size) {
                 transferred == static_cast<DWORD>(size);
     } else {
       CancelIoEx(pipe_, &overlapped);
-      WaitForSingleObject(overlapped.hEvent, kWriteTimeoutMilliseconds);
+      WaitForSingleObject(overlapped.hEvent, INFINITE);
     }
   }
 
@@ -1018,66 +1172,92 @@ bool Client::WriteAll(const char* data, size_t size) {
   return success;
 }
 
-bool Client::ReadChunk(char* buffer, DWORD size, DWORD* read) {
-  if (pipe_ == INVALID_HANDLE_VALUE) {
-    return false;
-  }
-
-  OVERLAPPED overlapped = {};
-  overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (overlapped.hEvent == nullptr) {
-    return false;
-  }
-
-  *read = 0;
-  bool success = false;
-  const BOOL started = ReadFile(pipe_, buffer, size, read, &overlapped);
-  if (started) {
-    success = *read > 0;
-  } else if (GetLastError() == ERROR_IO_PENDING) {
-    if (WaitForSingleObject(overlapped.hEvent, kReadTimeoutMilliseconds) == WAIT_OBJECT_0) {
-      success = GetOverlappedResult(pipe_, &overlapped, read, FALSE) != FALSE && *read > 0;
-    } else {
-      CancelIoEx(pipe_, &overlapped);
-      WaitForSingleObject(overlapped.hEvent, kReadTimeoutMilliseconds);
+DWORD Client::WaitForWorkerWake(HANDLE read_event, DWORD timeout_ms) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_.load() || has_pending_) {
+      return WAIT_OBJECT_0;
+    }
+    if (wake_event_ != nullptr) {
+      ResetEvent(wake_event_);
     }
   }
-
-  CloseHandle(overlapped.hEvent);
-  return success;
+  HANDLE handles[2] = {};
+  DWORD count = 0;
+  if (read_event != nullptr) {
+    handles[count++] = read_event;
+  }
+  if (wake_event_ != nullptr) {
+    handles[count++] = wake_event_;
+  }
+  if (count == 0) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (timeout_ms == INFINITE) {
+      wake_.wait(lock);
+    } else {
+      wake_.wait_for(lock, std::chrono::milliseconds(timeout_ms));
+    }
+    return WAIT_OBJECT_0;
+  }
+  return WaitForMultipleObjects(count, handles, FALSE, timeout_ms);
 }
 
 void Client::PumpInbound() {
-  if (pipe_ == INVALID_HANDLE_VALUE) {
+  if (pipe_ == INVALID_HANDLE_VALUE || read_overlapped_.hEvent == nullptr) {
     return;
+  }
+  if (read_buffer_.empty()) {
+    read_buffer_.assign(kPipeReadChunk, 0);
   }
 
   for (;;) {
-    if (pipe_ == INVALID_HANDLE_VALUE) {
+    if (pipe_ == INVALID_HANDLE_VALUE || !connected_now_) {
       return;
     }
 
-    DWORD available = 0;
-    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr)) {
-      Disconnect("peek failed (pipe closed)", GetLastError());
-      return;
-    }
-    if (available == 0) {
-      return;
+    if (!read_pending_) {
+      ResetEvent(read_overlapped_.hEvent);
+      DWORD read = 0;
+      const BOOL started =
+          ReadFile(pipe_, read_buffer_.data(), static_cast<DWORD>(read_buffer_.size()), &read,
+                   &read_overlapped_);
+      if (!started) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_IO_PENDING) {
+          Disconnect("read failed", error);
+          return;
+        }
+        read_pending_ = true;
+        return;
+      }
+      if (read == 0) {
+        Disconnect("read failed", 0);
+        return;
+      }
+      inbound_buffer_.append(read_buffer_.data(), read);
+      last_inbound_ms_ = NowMilliseconds();
+      if (inbound_buffer_.size() > kMaxInboundBufferBytes) {
+        Disconnect("inbound frame buffer overflow", 0);
+        return;
+      }
+      if (!ProcessInbound()) {
+        return;
+      }
+      continue;
     }
 
-    const DWORD chunk = (available < kPipeReadChunk) ? available : kPipeReadChunk;
-    std::vector<char> buffer(chunk);
+    if (WaitForSingleObject(read_overlapped_.hEvent, 0) != WAIT_OBJECT_0) {
+      return;
+    }
     DWORD read = 0;
-    if (!ReadChunk(buffer.data(), chunk, &read)) {
-      Disconnect("read failed", GetLastError());
+    if (GetOverlappedResult(pipe_, &read_overlapped_, &read, FALSE) == FALSE || read == 0) {
+      const DWORD error = GetLastError();
+      read_pending_ = false;
+      Disconnect("read failed (pipe closed)", error);
       return;
     }
-    if (read == 0) {
-      return;
-    }
-
-    inbound_buffer_.append(buffer.data(), read);
+    read_pending_ = false;
+    inbound_buffer_.append(read_buffer_.data(), read);
     last_inbound_ms_ = NowMilliseconds();
     if (inbound_buffer_.size() > kMaxInboundBufferBytes) {
       Disconnect("inbound frame buffer overflow", 0);
@@ -1143,8 +1323,19 @@ bool Client::HandleInbound(uint32_t opcode, const std::string& payload) {
     }
   }
 
+  if (inbound.invalid_ready) {
+    if (LoggingEnabled()) {
+      Log("ready rejected endpoint=" + inbound.endpoint +
+          " flavour=" + FlavourFromEndpoint(inbound.endpoint) +
+          " user_id=" + inbound.user_id);
+    }
+    Disconnect("READY validation failed", 0, true);
+    return false;
+  }
+
   if (inbound.ready) {
     reconnect_delay_seconds_ = kReconnectDelaySeconds;
+    next_pipe_index_ = 0;
     if (LoggingEnabled()) {
       Log("ready v=" + inbound.protocol_version + " endpoint=" + inbound.endpoint +
           " flavour=" + FlavourFromEndpoint(inbound.endpoint) +
@@ -1230,7 +1421,17 @@ void Client::WorkerMain() {
       if (connected_now_) {
         const int64_t now_ms = NowMilliseconds();
 
-        if (session_.ExpireInFlight(now_ms) && LoggingEnabled()) {
+        if (session_.awaiting_ready() &&
+            now_ms - attempt_started_ms_ >=
+                static_cast<int64_t>(kReadyTimeoutSeconds) * 1000) {
+          if (LoggingEnabled()) {
+            Log("ready timeout after " + std::to_string(kReadyTimeoutSeconds) +
+                "s pipe=discord-ipc-" + std::to_string(connected_pipe_index_));
+          }
+          Disconnect("awaiting READY timed out", 0, true);
+        }
+
+        if (connected_now_ && session_.ExpireInFlight(now_ms) && LoggingEnabled()) {
           Log("echo timeout after " + std::to_string(kEchoTimeoutSeconds) +
               "s; abandoning the in-flight update so the next one can be sent");
         }
@@ -1255,13 +1456,38 @@ void Client::WorkerMain() {
         }
       }
 
-      std::unique_lock<std::mutex> lock(mutex_);
-      if (stopping_.load()) {
-        lock.unlock();
-        break;
+      if (connected_now_) {
+        const int64_t wait_now_ms = NowMilliseconds();
+        int64_t deadline_ms = 0;
+        bool has_deadline = false;
+        const auto consider_deadline = [&deadline_ms, &has_deadline](int64_t candidate) {
+          if (!has_deadline || candidate < deadline_ms) {
+            deadline_ms = candidate;
+            has_deadline = true;
+          }
+        };
+        if (session_.awaiting_ready()) {
+          consider_deadline(attempt_started_ms_ +
+                            static_cast<int64_t>(kReadyTimeoutSeconds) * 1000);
+        }
+        if (session_.in_flight() && in_flight_sent_ms_ > 0) {
+          consider_deadline(in_flight_sent_ms_ +
+                            static_cast<int64_t>(kEchoTimeoutSeconds) * 1000);
+        }
+        if (LoggingEnabled()) {
+          consider_deadline(next_starvation_log_ms_);
+        }
+        DWORD timeout_ms = INFINITE;
+        if (has_deadline) {
+          const int64_t remaining_ms = deadline_ms - wait_now_ms;
+          timeout_ms = remaining_ms <= 0
+                           ? 0
+                           : static_cast<DWORD>(
+                                 (std::min)(remaining_ms, static_cast<int64_t>(2147483647)));
+        }
+        WaitForWorkerWake(read_pending_ ? read_overlapped_.hEvent : nullptr, timeout_ms);
+        continue;
       }
-      wake_.wait_until(lock, Clock::now() + std::chrono::milliseconds(kPollIntervalMilliseconds));
-      continue;
     }
 
     Clock::time_point next_attempt;
@@ -1269,12 +1495,15 @@ void Client::WorkerMain() {
       std::lock_guard<std::mutex> lock(mutex_);
       next_attempt = next_connect_attempt_;
     }
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (stopping_.load()) {
-      lock.unlock();
-      break;
-    }
-    wake_.wait_until(lock, next_attempt);
+    const int64_t remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(next_attempt - Clock::now())
+            .count();
+    const DWORD timeout_ms =
+        remaining_ms <= 0
+            ? 0
+            : static_cast<DWORD>(
+                  (std::min)(remaining_ms, static_cast<int64_t>(2147483647)));
+    WaitForWorkerWake(nullptr, timeout_ms);
   }
 
   if (connected_now_ && session_.ready()) {

@@ -55,7 +55,7 @@ constexpr int kEchoTimeoutSeconds = 10;
 constexpr int kReconnectDelaySeconds = 10;
 constexpr int kReconnectDelayMaxSeconds = 60;
 
-constexpr int kPollIntervalMilliseconds = 100;
+constexpr int kReadyTimeoutSeconds = 10;
 
 constexpr int kStarvationWarnSeconds = 30;
 
@@ -165,6 +165,7 @@ class Session {
     std::vector<OutboundFrame> replies;  // frames to write back (PONG)
     bool recognized = false;             // matched a protocol case below
     bool ready = false;                  // DISPATCH READY: handshake complete
+    bool invalid_ready = false;
     bool accepted = false;               // echo of our SET_ACTIVITY nonce
     bool command_error = false;          // evt:"ERROR"
     bool handshake_error = false;        // ERROR before READY: abort attempt
@@ -261,12 +262,12 @@ class Client {
 
   void WorkerMain();
   bool Connect();
-  void Disconnect(const char* reason, unsigned long error);
+  void Disconnect(const char* reason, unsigned long error, bool try_next_pipe = false);
   void ScheduleReconnect(const char* reason);
+  DWORD WaitForWorkerWake(HANDLE read_event, DWORD timeout_ms);
 
   bool WriteFrame(uint32_t opcode, const std::string& payload);
   bool WriteAll(const char* data, size_t size);
-  bool ReadChunk(char* buffer, DWORD size, DWORD* read);
   void PumpInbound();
   bool ProcessInbound();
   bool HandleInbound(uint32_t opcode, const std::string& payload);
@@ -275,6 +276,12 @@ class Client {
   void Log(const std::string& message);
 
   HANDLE pipe_ = INVALID_HANDLE_VALUE;
+  HANDLE wake_event_ = nullptr;
+  OVERLAPPED read_overlapped_ = {};
+  bool read_pending_ = false;
+  std::vector<char> read_buffer_;
+  int connected_pipe_index_ = -1;
+  int next_pipe_index_ = 0;
   std::thread worker_;
 
   mutable std::mutex mutex_;

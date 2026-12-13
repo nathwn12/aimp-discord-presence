@@ -21,11 +21,19 @@
 #ifndef AIMPDISCORDPRESENCE_SRC_COVER_PUBLISHER_H_
 #define AIMPDISCORDPRESENCE_SRC_COVER_PUBLISHER_H_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 
 namespace CoverPublisher {
+
+struct PreparedArt {
+  std::vector<uint8_t> bytes;
+  uint64_t width = 0;
+  uint64_t height = 0;
+  std::string sha256Hex;
+};
 
 struct Result {
   bool ok = false;
@@ -93,6 +101,9 @@ void CancelDriveConsent();
 // transport failures ("receive-failed phase=receive winhttp=12002",
 // "health-check-...") otherwise.
 Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime);
+
+Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime,
+               PreparedArt prepared_art);
 
 // Forgets every cached result and deletes the cache file (best effort).
 void ClearCache();

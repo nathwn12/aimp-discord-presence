@@ -27,6 +27,7 @@
 #include <cctype>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -217,6 +218,19 @@ class WinHttpHandle {
 
   WinHttpHandle(const WinHttpHandle&) = delete;
   WinHttpHandle& operator=(const WinHttpHandle&) = delete;
+  WinHttpHandle(WinHttpHandle&& other) noexcept : handle_(other.handle_) {
+    other.handle_ = nullptr;
+  }
+  WinHttpHandle& operator=(WinHttpHandle&& other) noexcept {
+    if (this != &other) {
+      if (handle_ != nullptr) {
+        WinHttpCloseHandle(handle_);
+      }
+      handle_ = other.handle_;
+      other.handle_ = nullptr;
+    }
+    return *this;
+  }
 
   HINTERNET get() const { return handle_; }
   bool valid() const { return handle_ != nullptr; }
@@ -225,10 +239,125 @@ class WinHttpHandle {
   HINTERNET handle_;
 };
 
-bool HttpGet(const std::string& url, std::string* body,
-             const std::string& user_agent = std::string(),
-             int* status_code = nullptr) {
-  body->clear();
+struct WinHttpSessionEntry {
+  HINTERNET handle = nullptr;
+  int references = 0;
+  bool retired = false;
+};
+
+struct WinHttpSessionPool {
+  std::mutex mutex;
+  std::unordered_map<std::wstring, std::shared_ptr<WinHttpSessionEntry>> sessions;
+
+  ~WinHttpSessionPool() {
+    for (auto& found : sessions) {
+      if (found.second != nullptr && found.second->handle != nullptr) {
+        WinHttpCloseHandle(found.second->handle);
+        found.second->handle = nullptr;
+      }
+    }
+  }
+};
+
+WinHttpSessionPool& SessionPool() {
+  static WinHttpSessionPool pool;
+  return pool;
+}
+
+class WinHttpSessionLease {
+ public:
+  WinHttpSessionLease(std::shared_ptr<WinHttpSessionEntry> entry, std::wstring key,
+                      bool reused)
+      : entry_(std::move(entry)), key_(std::move(key)), reused_(reused) {}
+  ~WinHttpSessionLease() { Release(); }
+
+  WinHttpSessionLease(const WinHttpSessionLease&) = delete;
+  WinHttpSessionLease& operator=(const WinHttpSessionLease&) = delete;
+  WinHttpSessionLease(WinHttpSessionLease&& other) noexcept
+      : entry_(std::move(other.entry_)),
+        key_(std::move(other.key_)),
+        reused_(other.reused_) {
+    other.reused_ = false;
+  }
+  WinHttpSessionLease& operator=(WinHttpSessionLease&& other) noexcept {
+    if (this != &other) {
+      Release();
+      entry_ = std::move(other.entry_);
+      key_ = std::move(other.key_);
+      reused_ = other.reused_;
+      other.reused_ = false;
+    }
+    return *this;
+  }
+
+  HINTERNET get() const { return entry_ != nullptr ? entry_->handle : nullptr; }
+  bool valid() const { return get() != nullptr; }
+  bool reused() const { return reused_; }
+
+  void Retire() {
+    if (entry_ == nullptr) {
+      return;
+    }
+    WinHttpSessionPool& pool = SessionPool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    entry_->retired = true;
+    const auto found = pool.sessions.find(key_);
+    if (found != pool.sessions.end() && found->second == entry_) {
+      pool.sessions.erase(found);
+    }
+  }
+
+  void Release() {
+    if (entry_ == nullptr) {
+      return;
+    }
+    std::shared_ptr<WinHttpSessionEntry> entry = std::move(entry_);
+    entry_.reset();
+    key_.clear();
+    WinHttpSessionPool& pool = SessionPool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    entry->references -= 1;
+    if (entry->retired && entry->references <= 0 && entry->handle != nullptr) {
+      WinHttpCloseHandle(entry->handle);
+      entry->handle = nullptr;
+    }
+  }
+
+ private:
+  std::shared_ptr<WinHttpSessionEntry> entry_;
+  std::wstring key_;
+  bool reused_;
+};
+
+WinHttpSessionLease AcquireSession(const std::wstring& host) {
+  WinHttpSessionPool& pool = SessionPool();
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  const auto found = pool.sessions.find(host);
+  if (found != pool.sessions.end() && found->second->handle != nullptr) {
+    found->second->references += 1;
+    return WinHttpSessionLease(found->second, host, true);
+  }
+  std::shared_ptr<WinHttpSessionEntry> entry =
+      std::make_shared<WinHttpSessionEntry>();
+  entry->handle = WinHttpOpen(L"AIMP-Discord-Presence/2.0",
+                              WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (entry->handle == nullptr) {
+    return WinHttpSessionLease(nullptr, host, false);
+  }
+  WinHttpSetTimeouts(entry->handle, kTimeoutMilliseconds, kTimeoutMilliseconds,
+                     kTimeoutMilliseconds, kTimeoutMilliseconds);
+  entry->references = 1;
+  pool.sessions[host] = entry;
+  return WinHttpSessionLease(entry, host, false);
+}
+
+bool HttpRequest(const std::string& url, const wchar_t* method,
+                 const std::string& user_agent, bool read_body, std::string* body,
+                 int* status_code) {
+  if (body != nullptr) {
+    body->clear();
+  }
   if (status_code != nullptr) {
     *status_code = 0;
   }
@@ -251,92 +380,126 @@ bool HttpGet(const std::string& url, std::string* body,
     return false;
   }
 
-  WinHttpHandle session(WinHttpOpen(L"AIMP-Discord-Presence/2.0",
-                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-  if (!session.valid()) {
-    return false;
-  }
-  WinHttpSetTimeouts(session.get(), kTimeoutMilliseconds, kTimeoutMilliseconds,
-                     kTimeoutMilliseconds, kTimeoutMilliseconds);
-
-  WinHttpHandle connection(WinHttpConnect(session.get(), host, components.nPort, 0));
-  if (!connection.valid()) {
-    return false;
-  }
-
+  const std::wstring host_key(host, components.dwHostNameLength);
   const DWORD flags = components.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-  WinHttpHandle request(WinHttpOpenRequest(connection.get(), L"GET", path, nullptr,
-                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                           flags));
-  if (!request.valid()) {
-    return false;
-  }
 
-  std::wstring header_block;
-  if (!user_agent.empty()) {
-    header_block = L"User-Agent: ";
-    header_block += WidenUtf8(user_agent);
-    header_block += L"\r\n";
-  }
-  if (!WinHttpSendRequest(request.get(),
-                          header_block.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
-                                               : header_block.c_str(),
-                          header_block.empty()
-                              ? 0
-                              : static_cast<DWORD>(header_block.size()),
-                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-      !WinHttpReceiveResponse(request.get(), nullptr)) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    WinHttpSessionLease session = AcquireSession(host_key);
+    if (!session.valid()) {
+      return false;
+    }
+    const bool reused = session.reused();
+    {
+      WinHttpHandle connection(WinHttpConnect(session.get(), host, components.nPort, 0));
+      if (connection.valid()) {
+        WinHttpHandle request(
+            WinHttpOpenRequest(connection.get(), method, path, nullptr,
+                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+        if (request.valid()) {
+          std::wstring header_block;
+          if (!user_agent.empty()) {
+            header_block = L"User-Agent: ";
+            header_block += WidenUtf8(user_agent);
+            header_block += L"\r\n";
+          }
+          if (WinHttpSendRequest(request.get(),
+                                 header_block.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
+                                                      : header_block.c_str(),
+                                 header_block.empty()
+                                     ? 0
+                                     : static_cast<DWORD>(header_block.size()),
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(request.get(), nullptr)) {
+            DWORD status = 0;
+            DWORD status_size = sizeof(status);
+            if (WinHttpQueryHeaders(request.get(),
+                                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+                                    WINHTTP_NO_HEADER_INDEX)) {
+              if (status_code != nullptr) {
+                *status_code = static_cast<int>(status);
+              }
+              if (status != 200) {
+                return false;
+              }
+              if (!read_body) {
+                return true;
+              }
+              std::string result;
+              bool complete = false;
+              for (;;) {
+                DWORD available = 0;
+                if (!WinHttpQueryDataAvailable(request.get(), &available)) {
+                  break;
+                }
+                if (available == 0) {
+                  complete = true;
+                  break;
+                }
+                const DWORD chunk =
+                    (std::min)(available,
+                                 static_cast<DWORD>(kMaxResponseBytes - result.size()));
+                std::string buffer(static_cast<size_t>(chunk), '\0');
+                DWORD read = 0;
+                if (!WinHttpReadData(request.get(), buffer.data(), chunk, &read) ||
+                    read == 0) {
+                  break;
+                }
+                result.append(buffer, 0, static_cast<size_t>(read));
+                if (result.size() >= kMaxResponseBytes) {
+                  complete = true;
+                  break;
+                }
+              }
+              if (complete && body != nullptr) {
+                *body = std::move(result);
+                return true;
+              }
+              if (complete && body == nullptr) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (reused && attempt == 0) {
+      session.Retire();
+      continue;
+    }
     return false;
   }
+  return false;
+}
 
-  DWORD status = 0;
-  DWORD status_size = sizeof(status);
-  if (!WinHttpQueryHeaders(request.get(),
-                           WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                           WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                           WINHTTP_NO_HEADER_INDEX)) {
+bool HttpGet(const std::string& url, std::string* body,
+             const std::string& user_agent = std::string(),
+             int* status_code = nullptr) {
+  return HttpRequest(url, L"GET", user_agent, true, body, status_code);
+}
+
+bool HttpProbeExists(const std::string& url, const std::string& user_agent,
+                     int* status_code) {
+  int head_status = 0;
+  (void)HttpRequest(url, L"HEAD", user_agent, false, nullptr, &head_status);
+  if (head_status == 200) {
+    if (status_code != nullptr) {
+      *status_code = 200;
+    }
+    return true;
+  }
+  if (head_status == 404) {
+    if (status_code != nullptr) {
+      *status_code = 404;
+    }
     return false;
   }
+  int get_status = 0;
+  const bool get_ok = HttpRequest(url, L"GET", user_agent, false, nullptr, &get_status);
   if (status_code != nullptr) {
-    *status_code = static_cast<int>(status);
+    *status_code = get_status != 0 ? get_status : head_status;
   }
-  if (status != 200) {
-    return false;
-  }
-
-  std::string result;
-  bool complete = false;
-  for (;;) {
-    DWORD available = 0;
-    if (!WinHttpQueryDataAvailable(request.get(), &available)) {
-      break;
-    }
-    if (available == 0) {
-      complete = true;
-      break;
-    }
-
-    const DWORD chunk = (std::min)(
-        available, static_cast<DWORD>(kMaxResponseBytes - result.size()));
-    std::string buffer(static_cast<size_t>(chunk), '\0');
-    DWORD read = 0;
-    if (!WinHttpReadData(request.get(), buffer.data(), chunk, &read) || read == 0) {
-      break;
-    }
-    result.append(buffer, 0, static_cast<size_t>(read));
-    if (result.size() >= kMaxResponseBytes) {
-      complete = true;
-      break;
-    }
-  }
-
-  if (!complete) {
-    return false;
-  }
-
-  *body = std::move(result);
-  return true;
+  return get_ok && get_status == 200;
 }
 
 }  // namespace
@@ -417,26 +580,52 @@ std::string UpscaleItunesArtwork(const std::string& url) {
 namespace {
 
 std::string NormalizeForMatch(const std::string& text) {
+  const std::wstring wide = WidenUtf8(text);
   std::string normalized;
   normalized.reserve(text.size());
   bool separator_pending = false;
-
-  for (const char raw : text) {
-    const unsigned char value = static_cast<unsigned char>(raw);
-    const bool is_ascii_alnum = (value >= '0' && value <= '9') ||
-                                (value >= 'a' && value <= 'z') ||
-                                (value >= 'A' && value <= 'Z');
-    if (!is_ascii_alnum) {
+  size_t index = 0;
+  while (index < wide.size()) {
+    const wchar_t first = wide[index];
+    size_t unit = 1;
+    unsigned int codepoint = static_cast<unsigned int>(first);
+    if (first >= 0xD800 && first <= 0xDBFF && index + 1 < wide.size()) {
+      const wchar_t second = wide[index + 1];
+      if (second >= 0xDC00 && second <= 0xDFFF) {
+        unit = 2;
+        codepoint = 0x10000u + ((static_cast<unsigned int>(first) - 0xD800u) << 10) +
+                    (static_cast<unsigned int>(second) - 0xDC00u);
+      }
+    }
+    bool keep = false;
+    if (codepoint < 0x80) {
+      keep = (codepoint >= '0' && codepoint <= '9') ||
+             (codepoint >= 'a' && codepoint <= 'z') ||
+             (codepoint >= 'A' && codepoint <= 'Z');
+    } else {
+      WORD flags = 0;
+      if (GetStringTypeW(CT_CTYPE1, &wide[index], static_cast<int>(unit), &flags) != 0) {
+        keep = (flags & (C1_ALPHA | C1_DIGIT)) != 0;
+      }
+    }
+    if (!keep) {
       separator_pending = !normalized.empty();
+      index += unit;
       continue;
     }
     if (separator_pending) {
       normalized.push_back(' ');
       separator_pending = false;
     }
-    normalized.push_back(static_cast<char>(std::tolower(value)));
+    unsigned int lowered = codepoint;
+    if (unit == 1) {
+      wchar_t lowered_char = first;
+      CharLowerBuffW(&lowered_char, 1);
+      lowered = static_cast<unsigned int>(lowered_char);
+    }
+    AppendUtf8Codepoint(normalized, lowered);
+    index += unit;
   }
-
   return normalized;
 }
 
@@ -957,19 +1146,33 @@ void Resolver::Request(const std::string& artist, const std::string& album,
 
 std::string Resolver::Lookup(const std::string& artist, const std::string& album,
                              const std::string& file_path, const std::string& track) {
+  uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    generation = generation_;
+  }
+  return LookupWithGeneration(artist, album, file_path, track, generation);
+}
+
+std::string Resolver::LookupWithGeneration(const std::string& artist, const std::string& album,
+                                           const std::string& file_path,
+                                           const std::string& track, uint64_t generation) {
   const std::string key = BuildAlbumKey(artist, album, file_path);
 
   Log("online-art requested artist=\"" + artist + "\" album=\"" + album + "\"");
 
   std::string cached;
   if (TakeCached(key, &cached)) {
+    if (!GenerationCurrent(generation)) {
+      return std::string();
+    }
     LogOutcome(artist, album, cached);
     return cached;
   }
 
   bool definitive = false;
-  const std::string url = LookupUncached(artist, album, track, &definitive);
-  if (definitive) {
+  const std::string url = LookupUncached(artist, album, track, &definitive, generation);
+  if (definitive && GenerationCurrent(generation)) {
     StoreCached(key, url);
     LogOutcome(artist, album, url);
   }
@@ -977,14 +1180,23 @@ std::string Resolver::Lookup(const std::string& artist, const std::string& album
 }
 
 std::string Resolver::ResolveAlbumTitle(const std::string& artist,
-                                        const std::string& track) {
-  if (artist.empty() || track.empty() || stopping_.load()) {
+                                      const std::string& track) {
+  return ResolveAlbumTitleInternal(artist, track, 0);
+}
+
+std::string Resolver::ResolveAlbumTitleInternal(const std::string& artist,
+                                        const std::string& track, uint64_t generation) {
+  const auto inactive = [this, generation]() {
+    return stopping_.load() || !GenerationCurrent(generation);
+  };
+
+  if (artist.empty() || track.empty() || inactive()) {
     return std::string();
   }
 
   {
     const std::string url = BuildDeezerTrackSearchUrl(artist, track);
-    if (!url.empty() && !stopping_.load()) {
+    if (!url.empty() && !inactive()) {
       std::string body;
       if (HttpGet(url, &body) && DeezerTrackResultMatches(body, artist, track)) {
         const std::string album = ExtractDeezerTrackAlbumTitle(body);
@@ -995,13 +1207,13 @@ std::string Resolver::ResolveAlbumTitle(const std::string& artist,
     }
   }
 
-  if (stopping_.load()) {
+  if (inactive()) {
     return std::string();
   }
 
   {
     const std::string url = BuildItunesSongSearchUrl(artist, track);
-    if (!url.empty() && !stopping_.load()) {
+    if (!url.empty() && !inactive()) {
       std::string body;
       if (HttpGet(url, &body) && ItunesSongResultMatches(body, artist, track)) {
         const std::string album = ExtractItunesAlbumTitle(body);
@@ -1017,10 +1229,19 @@ std::string Resolver::ResolveAlbumTitle(const std::string& artist,
 
 std::string Resolver::LookupFromProvider(Provider provider, const std::string& artist,
                                          const std::string& album, bool* answered) {
+  return LookupFromProviderInternal(provider, artist, album, answered, 0);
+}
+
+std::string Resolver::LookupFromProviderInternal(Provider provider, const std::string& artist,
+                                         const std::string& album, bool* answered, uint64_t generation) {
+  const auto inactive = [this, generation]() {
+    return stopping_.load() || !GenerationCurrent(generation);
+  };
+
   if (answered != nullptr) {
     *answered = false;
   }
-  if (stopping_.load()) {
+  if (inactive()) {
     return std::string();
   }
 
@@ -1095,8 +1316,9 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
       }
       return std::string();
     }
+    if (inactive()) { return std::string(); }
     WaitForDiscogsSlot();
-    if (stopping_.load()) {
+    if (inactive()) {
       return std::string();
     }
     std::string body;
@@ -1123,11 +1345,12 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
       }
       return std::string();
     }
-    if (stopping_.load()) {
+    if (inactive()) {
       return std::string();
     }
+    if (inactive()) { return std::string(); }
     WaitForDiscogsSlot();
-    if (stopping_.load()) {
+    if (inactive()) {
       return std::string();
     }
     std::string detail;
@@ -1152,8 +1375,9 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
       }
       return std::string();
     }
+    if (inactive()) { return std::string(); }
     WaitForMusicBrainzSlot();
-    if (stopping_.load()) {
+    if (inactive()) {
       return std::string();
     }
     std::string body;
@@ -1174,12 +1398,11 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
       }
       return std::string();
     }
-    if (stopping_.load()) {
+    if (inactive()) {
       return std::string();
     }
-    std::string cover_body;
     int cover_status = 0;
-    if (HttpGet(cover_url, &cover_body, kUserAgent, &cover_status)) {
+    if (HttpProbeExists(cover_url, kUserAgent, &cover_status)) {
       if (answered != nullptr) {
         *answered = true;
       }
@@ -1199,19 +1422,19 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
       const std::string url = BuildMusicBrainzReleaseGroupUrl(artist, album);
       if (url.empty()) {
         group_answered = true;
-      } else if (!stopping_.load()) {
-        WaitForMusicBrainzSlot();
-        if (!stopping_.load()) {
+      } else if (!inactive()) {
+        if (inactive()) { return std::string(); }
+    WaitForMusicBrainzSlot();
+        if (!inactive()) {
           std::string body;
           if (HttpGet(url, &body, kUserAgent)) {
             group_answered = true;
             if (SearchResultMatches(body, Provider::kMusicBrainz, artist, album)) {
               const std::string mbid = ExtractMusicBrainzReleaseGroupId(body);
               const std::string cover_url = BuildCoverArtArchiveUrl(mbid);
-              if (!cover_url.empty() && !stopping_.load()) {
-                std::string cover_body;
+              if (!cover_url.empty() && !inactive()) {
                 int cover_status = 0;
-                if (HttpGet(cover_url, &cover_body, kUserAgent, &cover_status)) {
+                if (HttpProbeExists(cover_url, kUserAgent, &cover_status)) {
                   if (answered != nullptr) {
                     *answered = true;
                   }
@@ -1225,7 +1448,7 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
           }
         }
       }
-      if (stopping_.load()) {
+      if (inactive()) {
         return std::string();
       }
     }
@@ -1234,19 +1457,19 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
       const std::string url = BuildMusicBrainzReleaseSearchUrl(artist, album);
       if (url.empty()) {
         release_answered = true;
-      } else if (!stopping_.load()) {
-        WaitForMusicBrainzSlot();
-        if (!stopping_.load()) {
+      } else if (!inactive()) {
+        if (inactive()) { return std::string(); }
+    WaitForMusicBrainzSlot();
+        if (!inactive()) {
           std::string body;
           if (HttpGet(url, &body, kUserAgent)) {
             release_answered = true;
             if (SearchResultMatches(body, Provider::kMusicBrainzRelease, artist, album)) {
               const std::string mbid = ExtractMusicBrainzReleaseId(body);
               const std::string cover_url = BuildCoverArtArchiveReleaseUrl(mbid);
-              if (!cover_url.empty() && !stopping_.load()) {
-                std::string cover_body;
+              if (!cover_url.empty() && !inactive()) {
                 int cover_status = 0;
-                if (HttpGet(cover_url, &cover_body, kUserAgent, &cover_status)) {
+                if (HttpProbeExists(cover_url, kUserAgent, &cover_status)) {
                   if (answered != nullptr) {
                     *answered = true;
                   }
@@ -1260,7 +1483,7 @@ std::string Resolver::LookupFromProvider(Provider provider, const std::string& a
           }
         }
       }
-      if (stopping_.load()) {
+      if (inactive()) {
         return std::string();
       }
     }
@@ -1324,7 +1547,8 @@ void Resolver::StoreCached(const std::string& key, const std::string& url) {
 }
 
 std::string Resolver::LookupUncached(const std::string& artist, const std::string& album,
-                                     const std::string& track, bool* definitive) {
+                                     const std::string& track, bool* definitive,
+                                     uint64_t generation) {
   *definitive = false;
 
   if (artist.empty()) {
@@ -1332,100 +1556,306 @@ std::string Resolver::LookupUncached(const std::string& artist, const std::strin
     return std::string();
   }
 
-  if (stopping_.load()) {
+  const auto current = [this, generation]() {
+    return !stopping_.load() && GenerationCurrent(generation);
+  };
+  if (!current()) {
     return std::string();
   }
 
   std::string effective_album = album;
   if (effective_album.empty() && !track.empty()) {
-    const std::string resolved = ResolveAlbumTitle(artist, track);
+    std::string resolved;
+    try {
+      resolved = ResolveAlbumTitleInternal(artist, track, generation);
+    } catch (...) {
+      return std::string();
+    }
     if (!resolved.empty()) {
       effective_album = resolved;
     }
-    if (stopping_.load()) {
+    if (!current()) {
       return std::string();
     }
   }
 
   using ProviderAnswer = std::pair<std::string, bool>;
-  const auto launch_provider = [this](Provider provider, const std::string& lookup_artist,
-                                      const std::string& lookup_album) {
-    return std::async(std::launch::async, [this, provider, lookup_artist, lookup_album]() {
-      bool answered = false;
-      std::string url;
-      if (!stopping_.load()) {
-        url = LookupFromProvider(provider, lookup_artist, lookup_album, &answered);
-      }
-      return ProviderAnswer(url, answered);
-    });
+  struct PendingProvider {
+    std::future<ProviderAnswer> future;
+    std::thread thread;
   };
 
-  std::future<ProviderAnswer> future_deezer =
-      launch_provider(Provider::kDeezer, artist, effective_album);
-  std::future<ProviderAnswer> future_itunes =
-      launch_provider(Provider::kItunes, artist, effective_album);
-  const ProviderAnswer deezer = future_deezer.get();
-  if (stopping_.load()) {
-    (void)future_itunes.get();
+  const auto join_or_detach = [](std::thread& thread) {
+    if (!thread.joinable()) {
+      return;
+    }
+    try {
+      thread.join();
+    } catch (...) {
+      try {
+        thread.detach();
+      } catch (...) {
+      }
+    }
+  };
+
+  const auto launch_provider = [this, control = control_, generation](
+                                   Provider provider, const std::string& lookup_artist,
+                                   const std::string& lookup_album) {
+    {
+      std::lock_guard<std::mutex> lock(control->mutex);
+      ++control->active_tasks;
+    }
+    try {
+      std::packaged_task<ProviderAnswer()> task(
+          [this, control, provider, lookup_artist, lookup_album, generation]() {
+            struct Guard {
+              std::shared_ptr<ProviderControl> control;
+              ~Guard() {
+                {
+                  std::lock_guard<std::mutex> lock(control->mutex);
+                  --control->active_tasks;
+                }
+                control->cv.notify_all();
+              }
+            };
+            Guard guard{control};
+            bool answered = false;
+            std::string url;
+            try {
+              if (!control->sealed.load() && !stopping_.load() &&
+                  GenerationCurrent(generation)) {
+                url = LookupFromProviderInternal(provider, lookup_artist, lookup_album,
+                                                 &answered, generation);
+              }
+            } catch (...) {
+              url.clear();
+              answered = false;
+            }
+            return ProviderAnswer(url, answered);
+          });
+      PendingProvider pending;
+      pending.future = task.get_future();
+      pending.thread = std::thread(std::move(task));
+      return pending;
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> lock(control->mutex);
+        --control->active_tasks;
+      }
+      control->cv.notify_all();
+      throw;
+    }
+  };
+
+  const auto reap_pending = [this, control = control_, join_or_detach](
+                              std::vector<PendingProvider> pending) {
+    if (pending.empty()) {
+      return;
+    }
+    try {
+      std::lock_guard<std::mutex> lock(reap_threads_mutex_);
+      for (size_t index = 0; index < reap_threads_.size();) {
+        if (reap_threads_[index].done != nullptr &&
+            reap_threads_[index].done->load()) {
+          join_or_detach(reap_threads_[index].thread);
+          reap_threads_.erase(reap_threads_.begin() + static_cast<long>(index));
+        } else {
+          ++index;
+        }
+      }
+      reap_threads_.reserve(reap_threads_.size() + 1);
+    } catch (...) {
+    }
+    std::shared_ptr<std::vector<PendingProvider>> pending_box;
+    std::shared_ptr<std::atomic<bool>> done;
+    try {
+      pending_box = std::make_shared<std::vector<PendingProvider>>(std::move(pending));
+      done = std::make_shared<std::atomic<bool>>(false);
+    } catch (...) {
+      std::vector<PendingProvider>& entries =
+          pending_box != nullptr ? *pending_box : pending;
+      for (auto& entry : entries) {
+        try {
+          (void)entry.future.get();
+        } catch (...) {
+        }
+        join_or_detach(entry.thread);
+      }
+      return;
+    }
+    struct FrameGuard {
+      std::shared_ptr<ProviderControl> control;
+      std::shared_ptr<std::vector<PendingProvider>> pending;
+      std::shared_ptr<std::atomic<bool>> done;
+      bool counted = false;
+      bool handed_off = false;
+      ~FrameGuard() {
+        if (!counted || handed_off) {
+          return;
+        }
+        done->store(true);
+        for (auto& entry : *pending) {
+          try {
+            (void)entry.future.get();
+          } catch (...) {
+          }
+          if (!entry.thread.joinable()) {
+            continue;
+          }
+          try {
+            entry.thread.join();
+          } catch (...) {
+            try {
+              entry.thread.detach();
+            } catch (...) {
+            }
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(control->mutex);
+          --control->active_reapers;
+        }
+        control->cv.notify_all();
+      }
+    };
+    FrameGuard frame{control, pending_box, done, false, false};
+    {
+      std::lock_guard<std::mutex> lock(control->mutex);
+      ++control->active_reapers;
+    }
+    frame.counted = true;
+    std::thread reaper;
+    bool launched = false;
+    try {
+      reaper = std::thread([control, done, pending_box, join_or_detach]() {
+        struct Guard {
+          std::shared_ptr<ProviderControl> control;
+          std::shared_ptr<std::atomic<bool>> done;
+          ~Guard() {
+            done->store(true);
+            {
+              std::lock_guard<std::mutex> lock(control->mutex);
+              --control->active_reapers;
+            }
+            control->cv.notify_all();
+          }
+        };
+        Guard guard{control, done};
+        for (auto& entry : *pending_box) {
+          try {
+            (void)entry.future.get();
+          } catch (...) {
+          }
+          join_or_detach(entry.thread);
+        }
+      });
+      launched = true;
+      frame.handed_off = true;
+      std::lock_guard<std::mutex> lock(reap_threads_mutex_);
+      reap_threads_.emplace_back(std::move(reaper), done);
+    } catch (...) {
+      if (launched && reaper.joinable()) {
+        join_or_detach(reaper);
+      }
+    }
+  };
+
+  const auto await_any = [&current, &join_or_detach](
+                               std::vector<PendingProvider>& pending,
+                               bool* all_answered) {
+    std::string hit;
+    while (!pending.empty()) {
+      if (!current()) {
+        break;
+      }
+      bool progressed = false;
+      for (size_t index = 0; index < pending.size();) {
+        bool ready = false;
+        try {
+          ready = pending[index].future.wait_for(std::chrono::milliseconds(0)) ==
+                  std::future_status::ready;
+        } catch (...) {
+          ready = true;
+        }
+        if (!ready) {
+          ++index;
+          continue;
+        }
+        ProviderAnswer answer;
+        try {
+          answer = pending[index].future.get();
+        } catch (...) {
+          answer = ProviderAnswer(std::string(), false);
+        }
+        join_or_detach(pending[index].thread);
+        pending.erase(pending.begin() + static_cast<long>(index));
+        progressed = true;
+        *all_answered = *all_answered && answer.second;
+        if (!answer.first.empty()) {
+          hit = std::move(answer.first);
+          break;
+        }
+      }
+      if (!hit.empty() || pending.empty()) {
+        break;
+      }
+      if (!progressed) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    return hit;
+  };
+
+  std::vector<PendingProvider> tier1;
+  tier1.reserve(2);
+  try {
+    tier1.push_back(launch_provider(Provider::kDeezer, artist, effective_album));
+    tier1.push_back(launch_provider(Provider::kItunes, artist, effective_album));
+  } catch (...) {
+    reap_pending(std::move(tier1));
     return std::string();
   }
-  const ProviderAnswer itunes = future_itunes.get();
-  if (stopping_.load()) {
+  bool tier1_answered = true;
+  const std::string tier1_hit = await_any(tier1, &tier1_answered);
+  if (!current()) {
+    reap_pending(std::move(tier1));
     return std::string();
   }
-  if (!deezer.first.empty()) {
+  if (!tier1_hit.empty()) {
+    reap_pending(std::move(tier1));
     *definitive = true;
-    return deezer.first;
+    return tier1_hit;
   }
-  if (!itunes.first.empty()) {
-    *definitive = true;
-    return itunes.first;
-  }
-  const bool tier1_answered = deezer.second && itunes.second;
-  if (!tier1_answered) {
-    ;
+  reap_pending(std::move(tier1));
+
+  if (!current()) {
+    return std::string();
   }
 
-  if (stopping_.load()) {
+  std::vector<PendingProvider> tier2;
+  tier2.reserve(3);
+  try {
+    tier2.push_back(launch_provider(Provider::kMusicBrainz, artist, effective_album));
+    tier2.push_back(launch_provider(Provider::kWikipedia, artist, effective_album));
+    tier2.push_back(launch_provider(Provider::kDiscogs, artist, effective_album));
+  } catch (...) {
+    reap_pending(std::move(tier2));
+    return std::string();
+  }
+  bool tier2_answered = true;
+  const std::string tier2_hit = await_any(tier2, &tier2_answered);
+  if (!tier2_hit.empty() && current()) {
+    reap_pending(std::move(tier2));
+    *definitive = true;
+    return tier2_hit;
+  }
+  reap_pending(std::move(tier2));
+  if (!current()) {
     return std::string();
   }
 
-  std::future<ProviderAnswer> future_mb =
-      launch_provider(Provider::kMusicBrainz, artist, effective_album);
-  std::future<ProviderAnswer> future_wiki =
-      launch_provider(Provider::kWikipedia, artist, effective_album);
-  std::future<ProviderAnswer> future_discogs =
-      launch_provider(Provider::kDiscogs, artist, effective_album);
-  const ProviderAnswer mb = future_mb.get();
-  if (stopping_.load()) {
-    (void)future_wiki.get();
-    (void)future_discogs.get();
-    return std::string();
-  }
-  const ProviderAnswer wiki = future_wiki.get();
-  if (stopping_.load()) {
-    (void)future_discogs.get();
-    return std::string();
-  }
-  const ProviderAnswer discogs = future_discogs.get();
-  if (stopping_.load()) {
-    return std::string();
-  }
-
-  if (!mb.first.empty()) {
-    *definitive = true;
-    return mb.first;
-  }
-  if (!wiki.first.empty()) {
-    *definitive = true;
-    return wiki.first;
-  }
-  if (!discogs.first.empty()) {
-    *definitive = true;
-    return discogs.first;
-  }
-
-  *definitive = tier1_answered && mb.second && wiki.second && discogs.second;
+  *definitive = tier1_answered && tier2_answered;
   return std::string();
 }
 
@@ -1487,9 +1917,20 @@ void Resolver::WorkerMain() {
     const Callback callback = callback_;
     lock.unlock();
 
+    {
+      std::lock_guard<std::mutex> stale_lock(mutex_);
+      if (stopping_ || generation != generation_) {
+        continue;
+      }
+    }
+
     std::string url;
     if (online) {
-      url = Lookup(artist, album, file_path, track);
+      try {
+        url = LookupWithGeneration(artist, album, file_path, track, generation);
+      } catch (...) {
+        url.clear();
+      }
     }
 
     lock.lock();
@@ -1497,23 +1938,71 @@ void Resolver::WorkerMain() {
     lock.unlock();
 
     if (!stale && callback) {
-      callback(artist, album, file_path, url);
+      try {
+        callback(artist, album, file_path, url);
+      } catch (...) {
+      }
     }
   }
 }
 
+bool Resolver::GenerationCurrent(uint64_t generation) {
+  if (generation == 0) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  return generation == generation_;
+}
+
 void Resolver::Shutdown() {
+  std::lock_guard<std::mutex> shutdown_lock(shutdown_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopping_) {
-      return;
-    }
     stopping_ = true;
   }
   wake_.notify_all();
 
   if (worker_.joinable()) {
     worker_.join();
+  }
+
+  control_->sealed.store(true);
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(control_->mutex);
+      control_->cv.wait(lock, [this] {
+        return control_->active_tasks == 0 && control_->active_reapers == 0;
+      });
+    }
+    std::vector<ReapEntry> entries;
+    {
+      std::lock_guard<std::mutex> lock(reap_threads_mutex_);
+      entries.swap(reap_threads_);
+    }
+    for (auto& entry : entries) {
+      if (entry.thread.joinable()) {
+        try {
+          entry.thread.join();
+        } catch (...) {
+          try {
+            entry.thread.detach();
+          } catch (...) {
+          }
+        }
+      }
+    }
+    bool more = false;
+    {
+      std::lock_guard<std::mutex> lock(control_->mutex);
+      more = control_->active_tasks != 0 || control_->active_reapers != 0;
+    }
+    if (!more) {
+      std::lock_guard<std::mutex> lock(reap_threads_mutex_);
+      more = !reap_threads_.empty();
+      if (!more) {
+        break;
+      }
+    }
   }
 }
 

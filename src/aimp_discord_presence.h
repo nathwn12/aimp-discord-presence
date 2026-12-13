@@ -115,7 +115,7 @@ class AimpDiscordPresence :
     bool timestamp = true;
     bool use_albumart = true;
     bool use_albumart_online = true;
-    bool local_cover = true;
+    bool local_cover = false;
     std::wstring cover_cache;
     std::wstring cover_host = L"auto";
     std::wstring drive_client_id;
@@ -149,7 +149,7 @@ class AimpDiscordPresence :
   Properties settings;
 
   std::unique_ptr<DiscordIpc::Client> client_;
-  AlbumArt::Resolver album_art_;
+  std::unique_ptr<AlbumArt::Resolver> album_art_;
 
   std::mutex presence_mutex_;
   DiscordIpc::Activity activity_;
@@ -172,6 +172,7 @@ class AimpDiscordPresence :
   std::atomic<double> sent_position_{0.0};
   std::atomic<int64_t> sent_at_seconds_{0};
   bool paused_ = false;
+  void EvaluatePendingArtworkGate();
 
   std::thread cover_worker_;
   std::mutex cover_mutex_;
@@ -181,6 +182,8 @@ class AimpDiscordPresence :
   std::string cover_request_hash_;
   std::string cover_request_mime_;
   std::vector<unsigned char> cover_request_bytes_;
+  uint64_t cover_request_width_ = 0;
+  uint64_t cover_request_height_ = 0;
   std::string cover_inflight_hash_;
   bool cover_result_ready_ = false;
   bool cover_result_ok_ = false;

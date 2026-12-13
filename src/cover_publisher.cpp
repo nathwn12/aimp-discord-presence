@@ -22,6 +22,9 @@
 
 #include <winsock2.h>
 #include <windows.h>
+#include <aclapi.h>
+#include <dpapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <wincodec.h>
 #include <winhttp.h>
@@ -46,6 +49,8 @@
 
 #include "utils.h"
 
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "windowscodecs.lib")
@@ -74,11 +79,14 @@ constexpr long long kDriveAccessTokenSkewSeconds = 60;
 constexpr size_t kMaxDriveResponseBytes = 64 * 1024;
 constexpr size_t kMaxLoopbackRequestBytes = 8 * 1024;
 constexpr char kDriveFolderName[] = "aimp-covers";
+constexpr char kDriveFolderTagKey[] = "aimp-covers";
+constexpr char kDriveStateDpapiPrefix[] = "dpapi-v1:";
 constexpr char kDriveAuthEndpoint[] = "https://accounts.google.com/o/oauth2/v2/auth";
 constexpr char kDriveScope[] = "https://www.googleapis.com/auth/drive.file";
 constexpr char kDriveLh3UrlPrefix[] = "https://lh3.googleusercontent.com/d/";
 
 constexpr UINT kMaxImageDimension = 512;
+constexpr uint64_t kMaxImagePixels = 100000000ull;
 constexpr size_t kSkipReencodeMaxBytes = 256 * 1024;
 constexpr float kJpegQuality = 0.85f;
 
@@ -591,16 +599,35 @@ Result ClassifyDriveUpload(DWORD status, const std::string& body) {
   return Failure("drive-http-" + std::to_string(status));
 }
 
-std::string BuildDriveFolderQuery() {
-  const std::string query = "name='" + std::string(kDriveFolderName) +
+std::string BuildDriveFolderQueryForName(const std::string& folder_name, const std::string& fields,
+                                         const std::string& page_size) {
+  const std::string query = "name='" + folder_name +
                             "' and mimeType='application/vnd.google-apps.folder' and trashed=false";
   return "/drive/v3/files?q=" + Utils::UriEncode(query) +
-         "&spaces=drive&pageSize=10&fields=files(id)";
+         "&spaces=drive&pageSize=" + page_size + "&fields=" + fields;
+}
+
+std::string BuildDriveFolderQuery() {
+  return BuildDriveFolderQueryForName(kDriveFolderName, "files(id)", "10");
+}
+
+std::string BuildDriveFolderQueryForTag(const std::string& folder_name) {
+  return BuildDriveFolderQueryForName(folder_name,
+                                      "files(id,name,mimeType,trashed,owners,appProperties)", "1");
+}
+
+std::string BuildDriveFolderMetadataForTag(const std::string& folder_name, const std::string& tag) {
+  std::string metadata = std::string("{\"name\":\"") + folder_name +
+                           "\",\"mimeType\":\"application/vnd.google-apps.folder\"";
+  if (!tag.empty()) {
+    metadata += ",\"appProperties\":{\"aimp-covers\":\"" + tag + "\"}";
+  }
+  metadata += "}";
+  return metadata;
 }
 
 std::string BuildDriveFolderMetadata() {
-  return std::string("{\"name\":\"") + kDriveFolderName +
-         "\",\"mimeType\":\"application/vnd.google-apps.folder\"}";
+  return BuildDriveFolderMetadataForTag(kDriveFolderName, std::string());
 }
 
 std::string BuildDrivePermissionMetadata() { return "{\"role\":\"reader\",\"type\":\"anyone\"}"; }
@@ -882,11 +909,15 @@ CompressionPlan PlanCompression(UINT width, UINT height, size_t byte_size) {
   return plan;
 }
 
+bool IsCacheKey(const std::string& key);
+
 struct PreparedImage {
   std::vector<unsigned char> bytes;  // exactly what gets uploaded
   std::string mime;                  // announces those bytes
   std::string note;                  // one-line size/dimension record for the log
   bool reencoded = false;
+  bool pixel_cap_exceeded = false;
+  std::string cache_key;
 };
 
 std::string HexHResult(HRESULT hr) {
@@ -902,22 +933,165 @@ std::string ImageNote(size_t input_bytes, size_t output_bytes, UINT source_width
          std::to_string(output_width) + "x" + std::to_string(output_height) + " mode=" + mode;
 }
 
-PreparedImage OriginalImage(const std::vector<unsigned char>& source, const char* mime, UINT width, UINT height,
+PreparedImage OriginalImage(std::vector<unsigned char>&& source, const char* mime, UINT width, UINT height,
                             const std::string& wic_error) {
   PreparedImage prepared;
-  prepared.bytes = source;
-  prepared.mime = mime != nullptr ? std::string(mime) : std::string();
   prepared.note = ImageNote(source.size(), source.size(), width, height, width, height, "original");
+  prepared.bytes = std::move(source);
+  prepared.mime = mime != nullptr ? std::string(mime) : std::string();
   if (!wic_error.empty()) {
     prepared.note += " wic-failed=" + wic_error;
   }
   return prepared;
 }
 
-PreparedImage PrepareImageForUpload(const std::vector<unsigned char>& source, const char* mime) {
+uint32_t ReadBe32(const std::vector<unsigned char>& data, size_t at) {
+  return (static_cast<uint32_t>(data[at]) << 24) | (static_cast<uint32_t>(data[at + 1]) << 16) |
+         (static_cast<uint32_t>(data[at + 2]) << 8) | static_cast<uint32_t>(data[at + 3]);
+}
+
+uint32_t ReadLe32(const std::vector<unsigned char>& data, size_t at) {
+  return static_cast<uint32_t>(data[at]) | (static_cast<uint32_t>(data[at + 1]) << 8) |
+         (static_cast<uint32_t>(data[at + 2]) << 16) | (static_cast<uint32_t>(data[at + 3]) << 24);
+}
+
+uint32_t ReadBe16(const std::vector<unsigned char>& data, size_t at) {
+  return (static_cast<uint32_t>(data[at]) << 8) | static_cast<uint32_t>(data[at + 1]);
+}
+
+uint32_t ReadLe16(const std::vector<unsigned char>& data, size_t at) {
+  return static_cast<uint32_t>(data[at]) | (static_cast<uint32_t>(data[at + 1]) << 8);
+}
+
+uint32_t ReadLe24(const std::vector<unsigned char>& data, size_t at) {
+  return static_cast<uint32_t>(data[at]) | (static_cast<uint32_t>(data[at + 1]) << 8) |
+         (static_cast<uint32_t>(data[at + 2]) << 16);
+}
+
+bool ReadImageHeaderSize(const std::vector<unsigned char>& data, uint64_t* width, uint64_t* height) {
+  *width = 0;
+  *height = 0;
+  const size_t size = data.size();
+  if (size >= 24 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4e && data[3] == 0x47 &&
+      data[4] == 0x0d && data[5] == 0x0a && data[6] == 0x1a && data[7] == 0x0a && data[12] == 'I' &&
+      data[13] == 'H' && data[14] == 'D' && data[15] == 'R') {
+    *width = ReadBe32(data, 16);
+    *height = ReadBe32(data, 20);
+    return *width > 0 && *height > 0;
+  }
+  if (size >= 10 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' &&
+      ((data[3] == '8' && data[4] == '7' && data[5] == 'a') ||
+       (data[3] == '8' && data[4] == '9' && data[5] == 'a'))) {
+    *width = ReadLe16(data, 6);
+    *height = ReadLe16(data, 8);
+    return *width > 0 && *height > 0;
+  }
+  if (size >= 30 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+      data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+    const uint32_t chunk_size = ReadLe32(data, 16);
+    const size_t chunk_end = 20 + static_cast<size_t>(chunk_size);
+    if (chunk_end > size) {
+      return false;
+    }
+    if (data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'X') {
+      if (chunk_size < 10) {
+        return false;
+      }
+      *width = static_cast<uint64_t>(ReadLe24(data, 24)) + 1;
+      *height = static_cast<uint64_t>(ReadLe24(data, 27)) + 1;
+      return true;
+    }
+    if (data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == ' ' &&
+        chunk_size >= 10 && data[23] == 0x9d && data[24] == 0x01 && data[25] == 0x2a) {
+      *width = ReadLe16(data, 26) & 0x3fff;
+      *height = ReadLe16(data, 28) & 0x3fff;
+      return *width > 0 && *height > 0;
+    }
+    if (data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'L' &&
+        chunk_size >= 5 && data[20] == 0x2f) {
+      const uint32_t packed = ReadLe32(data, 21);
+      *width = static_cast<uint64_t>(packed & 0x3fff) + 1;
+      *height = static_cast<uint64_t>((packed >> 14) & 0x3fff) + 1;
+      return true;
+    }
+    return false;
+  }
+  if (size >= 4 && data[0] == 0xff && data[1] == 0xd8) {
+    size_t at = 2;
+    while (at + 1 < size) {
+      if (data[at] != 0xff) {
+        return false;
+      }
+      ++at;
+      while (at < size && data[at] == 0xff) {
+        ++at;
+      }
+      if (at >= size) {
+        return false;
+      }
+      const unsigned char marker = data[at];
+      ++at;
+      if (marker == 0xd8 || marker == 0xd9 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (at + 1 >= size) {
+        return false;
+      }
+      const uint32_t segment_length = ReadBe16(data, at);
+      if (segment_length < 2 || at + segment_length > size) {
+        return false;
+      }
+      const bool is_sof = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 &&
+                          marker != 0xcc;
+      if (is_sof) {
+        if (segment_length < 7) {
+          return false;
+        }
+        *height = ReadBe16(data, at + 3);
+        *width = ReadBe16(data, at + 5);
+        return *width > 0 && *height > 0;
+      }
+      if (marker == 0xda) {
+        return false;
+      }
+      at += segment_length;
+    }
+    return false;
+  }
+  return false;
+}
+PreparedImage PrepareImageForUploadImpl(std::vector<unsigned char> source, const char* mime,
+                                        const CoverPublisher::PreparedArt* art) {
+  uint64_t header_width = 0;
+  uint64_t header_height = 0;
+  const bool header_parsed = ReadImageHeaderSize(source, &header_width, &header_height);
+  if (header_parsed && header_height > 0 && header_width > kMaxImagePixels / header_height) {
+    PreparedImage rejected;
+    rejected.pixel_cap_exceeded = true;
+    rejected.mime = mime != nullptr ? std::string(mime) : std::string();
+    rejected.note = "input=" + std::to_string(source.size()) + " output=0 dims=" +
+                    std::to_string(header_width) + "x" + std::to_string(header_height) +
+                    "->0x0 mode=pixel-cap-exceeded";
+    return rejected;
+  }
+  if (art != nullptr && art->width > 0 && art->height > 0 && header_parsed &&
+      header_width == art->width && header_height == art->height) {
+    const UINT verified_w = static_cast<UINT>(header_width);
+    const UINT verified_h = static_cast<UINT>(header_height);
+    const CompressionPlan plan = PlanCompression(verified_w, verified_h, source.size());
+    if (!plan.reencode) {
+      PreparedImage prepared;
+      prepared.mime = mime != nullptr ? std::string(mime) : std::string();
+      prepared.note = ImageNote(source.size(), source.size(), verified_w, verified_h, verified_w,
+                                verified_h, "original");
+      prepared.bytes = std::move(source);
+      return prepared;
+    }
+  }
   const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool own_com = SUCCEEDED(com);
   PreparedImage prepared;
+  bool pixel_cap_exceeded = false;
   UINT source_width = 0;
   UINT source_height = 0;
   std::string error;
@@ -945,13 +1119,18 @@ PreparedImage PrepareImageForUpload(const std::vector<unsigned char>& source, co
     if (SUCCEEDED(hr)) {
       hr = frame->GetSize(&source_width, &source_height);
     }
+    if (SUCCEEDED(hr) && static_cast<uint64_t>(source_width) * static_cast<uint64_t>(source_height) >
+                             kMaxImagePixels) {
+      pixel_cap_exceeded = true;
+      error = "pixel-cap";
+    }
     if (FAILED(hr)) {
       error = "decode:" + HexHResult(hr);
     }
 
     const CompressionPlan plan = PlanCompression(source_width, source_height, source.size());
     if (error.empty() && !plan.reencode) {
-      prepared = OriginalImage(source, mime, source_width, source_height, std::string());
+      prepared = OriginalImage(std::move(source), mime, source_width, source_height, std::string());
     } else if (error.empty()) {
       Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
       Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
@@ -1060,13 +1239,27 @@ PreparedImage PrepareImageForUpload(const std::vector<unsigned char>& source, co
   if (own_com) {
     CoUninitialize();
   }
+  if (pixel_cap_exceeded) {
+    PreparedImage rejected;
+    rejected.pixel_cap_exceeded = true;
+    rejected.mime = mime != nullptr ? std::string(mime) : std::string();
+    rejected.note =
+        ImageNote(source.size(), 0, source_width, source_height, 0, 0, "pixel-cap-exceeded");
+    return rejected;
+  }
   if (!error.empty()) {
-    return OriginalImage(source, mime, source_width, source_height, error);
+    return OriginalImage(std::move(source), mime, source_width, source_height, error);
   }
   return prepared;
 }
 
-std::string UploadCacheKey(const PreparedImage& image) { return Sha256Hex(image.bytes); }
+PreparedImage PrepareImageForUpload(const std::vector<unsigned char>& source, const char* mime) {
+  return PrepareImageForUploadImpl(std::vector<unsigned char>(source), mime, nullptr);
+}
+
+std::string UploadCacheKey(const PreparedImage& image) {
+  return image.cache_key.empty() ? Sha256Hex(image.bytes) : image.cache_key;
+}
 
 
 struct CacheEntry {
@@ -1197,35 +1390,239 @@ bool ReadWholeFile(const std::string& path, std::string* out) {
   return ok;
 }
 
-bool WriteWholeFile(const std::string& path, const std::string& content) {
+int Base64Value(char c) {
+  if (c >= 'A' && c <= 'Z') {
+    return c - 'A';
+  }
+  if (c >= 'a' && c <= 'z') {
+    return c - 'a' + 26;
+  }
+  if (c >= '0' && c <= '9') {
+    return c - '0' + 52;
+  }
+  if (c == '+') {
+    return 62;
+  }
+  if (c == '/') {
+    return 63;
+  }
+  return -1;
+}
+
+std::string Base64EncodeBytes(const unsigned char* data, size_t length) {
+  static const char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string encoded;
+  if (data == nullptr) {
+    return encoded;
+  }
+  encoded.reserve(((length + 2) / 3) * 4);
+  size_t i = 0;
+  while (i + 3 <= length) {
+    const uint32_t chunk = (static_cast<uint32_t>(data[i]) << 16) |
+                           (static_cast<uint32_t>(data[i + 1]) << 8) | static_cast<uint32_t>(data[i + 2]);
+    encoded.push_back(kAlphabet[(chunk >> 18) & 0x3f]);
+    encoded.push_back(kAlphabet[(chunk >> 12) & 0x3f]);
+    encoded.push_back(kAlphabet[(chunk >> 6) & 0x3f]);
+    encoded.push_back(kAlphabet[chunk & 0x3f]);
+    i += 3;
+  }
+  const size_t remaining = length - i;
+  if (remaining == 1) {
+    const uint32_t chunk = static_cast<uint32_t>(data[i]) << 16;
+    encoded.push_back(kAlphabet[(chunk >> 18) & 0x3f]);
+    encoded.push_back(kAlphabet[(chunk >> 12) & 0x3f]);
+    encoded += "==";
+  } else if (remaining == 2) {
+    const uint32_t chunk =
+        (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1]) << 8);
+    encoded.push_back(kAlphabet[(chunk >> 18) & 0x3f]);
+    encoded.push_back(kAlphabet[(chunk >> 12) & 0x3f]);
+    encoded.push_back(kAlphabet[(chunk >> 6) & 0x3f]);
+    encoded.push_back('=');
+  }
+  return encoded;
+}
+
+bool Base64DecodeBytes(const std::string& text, std::vector<unsigned char>* out) {
+  std::string clean;
+  for (char c : text) {
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+      clean.push_back(c);
+    }
+  }
+  if (clean.empty() || clean.size() % 4 != 0) {
+    return false;
+  }
+  out->clear();
+  for (size_t i = 0; i < clean.size(); i += 4) {
+    const bool last = i + 4 == clean.size();
+    int values[4] = {0, 0, 0, 0};
+    int padding = 0;
+    for (size_t j = 0; j < 4; ++j) {
+      const char c = clean[i + j];
+      if (c == '=') {
+        if (!last || j < 2) {
+          return false;
+        }
+        ++padding;
+      } else {
+        if (padding > 0) {
+          return false;
+        }
+        values[j] = Base64Value(c);
+        if (values[j] < 0) {
+          return false;
+        }
+      }
+    }
+    if (padding > 2) {
+      return false;
+    }
+    const uint32_t chunk = (static_cast<uint32_t>(values[0]) << 18) |
+                           (static_cast<uint32_t>(values[1]) << 12) |
+                           (static_cast<uint32_t>(values[2]) << 6) | static_cast<uint32_t>(values[3]);
+    out->push_back(static_cast<unsigned char>((chunk >> 16) & 0xff));
+    if (padding < 2) {
+      out->push_back(static_cast<unsigned char>((chunk >> 8) & 0xff));
+    }
+    if (padding < 1) {
+      out->push_back(static_cast<unsigned char>(chunk & 0xff));
+    }
+  }
+  return !out->empty();
+}
+
+bool ProtectDriveStateText(const std::string& plain, std::string* out) {
+  DATA_BLOB input = {};
+  input.cbData = static_cast<DWORD>(plain.size());
+  input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()));
+  DATA_BLOB protected_blob = {};
+  if (CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                       &protected_blob) == FALSE) {
+    return false;
+  }
+  const std::string encoded = Base64EncodeBytes(protected_blob.pbData, protected_blob.cbData);
+  LocalFree(protected_blob.pbData);
+  if (encoded.empty()) {
+    return false;
+  }
+  *out = std::string(kDriveStateDpapiPrefix) + encoded + "\n";
+  return true;
+}
+
+bool UnprotectDriveStateText(const std::string& content, std::string* plain) {
+  const std::string trimmed = TrimWhitespace(content);
+  const std::string prefix(kDriveStateDpapiPrefix);
+  if (trimmed.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  std::vector<unsigned char> decoded;
+  if (!Base64DecodeBytes(trimmed.substr(prefix.size()), &decoded) || decoded.empty()) {
+    return false;
+  }
+  DATA_BLOB input = {};
+  input.cbData = static_cast<DWORD>(decoded.size());
+  input.pbData = decoded.data();
+  DATA_BLOB unprotected = {};
+  if (CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                         &unprotected) == FALSE) {
+    return false;
+  }
+  plain->assign(reinterpret_cast<const char*>(unprotected.pbData), unprotected.cbData);
+  LocalFree(unprotected.pbData);
+  return !plain->empty();
+}
+
+bool IsDpapiWrappedDriveState(const std::string& content) {
+  const std::string trimmed = TrimWhitespace(content);
+  return trimmed.compare(0, sizeof(kDriveStateDpapiPrefix) - 1, kDriveStateDpapiPrefix) == 0;
+}
+
+bool OwnerOnlySecurityDescriptor(PSECURITY_DESCRIPTOR* descriptor) {
+  *descriptor = nullptr;
+  return ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;OW)", SDDL_REVISION_1,
+                                                              descriptor, nullptr) != FALSE;
+}
+
+void ApplyOwnerOnlyDacl(const std::wstring& path) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!OwnerOnlySecurityDescriptor(&descriptor)) {
+    return;
+  }
+  BOOL dacl_present = FALSE;
+  BOOL dacl_defaulted = FALSE;
+  PACL dacl = nullptr;
+  if (GetSecurityDescriptorDacl(descriptor, &dacl_present, &dacl, &dacl_defaulted) != FALSE &&
+      dacl_present && dacl != nullptr) {
+    SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                          dacl, nullptr);
+  }
+  LocalFree(descriptor);
+}
+
+bool WriteWholeFileInternal(const std::string& path, const std::string& content, bool owner_only) {
   const std::wstring wide = Utils::ToWString(path);
   if (wide.empty()) {
     return false;
   }
-  const std::wstring temp = wide + L".tmp";
-  HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) {
-    return false;
-  }
-  bool ok = true;
-  const char* data = content.data();
-  size_t remaining = content.size();
-  while (remaining > 0) {
-    const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 1 << 20));
-    DWORD written = 0;
-    if (WriteFile(file, data, chunk, &written, nullptr) == FALSE || written != chunk) {
-      ok = false;
-      break;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const std::wstring temp = wide + L"." + Utils::ToWString(RandomToken(12)) + L".tmp";
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    SECURITY_ATTRIBUTES attributes = {};
+    if (owner_only) {
+      if (!OwnerOnlySecurityDescriptor(&descriptor)) {
+        return false;
+      }
+      attributes.nLength = sizeof(attributes);
+      attributes.lpSecurityDescriptor = descriptor;
+      attributes.bInheritHandle = FALSE;
     }
-    data += chunk;
-    remaining -= chunk;
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, owner_only ? &attributes : nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (descriptor != nullptr) {
+      LocalFree(descriptor);
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+      if (GetLastError() == ERROR_FILE_EXISTS) {
+        continue;
+      }
+      return false;
+    }
+    bool ok = true;
+    const char* data = content.data();
+    size_t remaining = content.size();
+    while (remaining > 0) {
+      const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 1 << 20));
+      DWORD written = 0;
+      if (WriteFile(file, data, chunk, &written, nullptr) == FALSE || written != chunk) {
+        ok = false;
+        break;
+      }
+      data += chunk;
+      remaining -= chunk;
+    }
+    CloseHandle(file);
+    if (!ok ||
+        MoveFileExW(temp.c_str(), wide.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+      DeleteFileW(temp.c_str());
+      return false;
+    }
+    if (owner_only) {
+      ApplyOwnerOnlyDacl(wide);
+    }
+    return true;
   }
-  CloseHandle(file);
-  if (!ok || MoveFileExW(temp.c_str(), wide.c_str(), MOVEFILE_REPLACE_EXISTING) == FALSE) {
-    DeleteFileW(temp.c_str());
-    return false;
-  }
-  return true;
+  return false;
+}
+
+bool WriteWholeFile(const std::string& path, const std::string& content) {
+  return WriteWholeFileInternal(path, content, false);
+}
+
+bool WriteWholeFileSecure(const std::string& path, const std::string& content) {
+  return WriteWholeFileInternal(path, content, true);
 }
 
 void LoadCacheLocked() {
@@ -1312,6 +1709,7 @@ void CacheStore(const std::string& key, const Result& result, long long now) {
 struct DriveState {
   std::string refresh_token;
   std::string folder_id;
+  std::string folder_tag;
 };
 
 bool IsDriveRefreshToken(const std::string& token) {
@@ -1326,7 +1724,7 @@ bool IsDriveRefreshToken(const std::string& token) {
   return true;
 }
 
-bool ParseDriveState(const std::string& content, DriveState* state) {
+bool ParseDriveStatePlain(const std::string& content, DriveState* state) {
   DriveState parsed;
   size_t start = 0;
   for (;;) {
@@ -1347,6 +1745,15 @@ bool ParseDriveState(const std::string& content, DriveState* state) {
         parsed.refresh_token = value;
       } else if (key == "folder_id") {
         parsed.folder_id = LooksLikeDriveFileId(value) ? value : std::string();
+      } else if (key == "folder_tag") {
+        parsed.folder_tag = value.size() <= 64 ? value : std::string();
+        for (char c : parsed.folder_tag) {
+          if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+                c == '_')) {
+            parsed.folder_tag.clear();
+            break;
+          }
+        }
       } else {
         return false;  // an unknown key means this is not our file
       }
@@ -1363,14 +1770,38 @@ bool ParseDriveState(const std::string& content, DriveState* state) {
   return true;
 }
 
-std::string FormatDriveState(const DriveState& state) {
+bool ParseDriveState(const std::string& content, DriveState* state) {
+  if (IsDpapiWrappedDriveState(content)) {
+    std::string plain;
+    if (!UnprotectDriveStateText(content, &plain)) {
+      return false;
+    }
+    return ParseDriveStatePlain(plain, state);
+  }
+  return ParseDriveStatePlain(content, state);
+}
+
+std::string FormatDriveStatePlain(const DriveState& state) {
   std::string content = "# aimp-discord-presence drive state v1\n";
   content += "refresh_token=" + state.refresh_token + "\n";
   if (!state.folder_id.empty()) {
     content += "folder_id=" + state.folder_id + "\n";
   }
+  if (!state.folder_tag.empty()) {
+    content += "folder_tag=" + state.folder_tag + "\n";
+  }
   return content;
 }
+
+std::string FormatDriveState(const DriveState& state) {
+  std::string wrapped;
+  if (!ProtectDriveStateText(FormatDriveStatePlain(state), &wrapped)) {
+    return std::string();
+  }
+  return wrapped;
+}
+
+bool SaveDriveState(const std::string& path, const DriveState& state);
 
 bool LoadDriveState(const std::string& path, DriveState* state) {
   if (path.empty()) {
@@ -1380,14 +1811,24 @@ bool LoadDriveState(const std::string& path, DriveState* state) {
   if (!ReadWholeFile(path, &content)) {
     return false;
   }
-  return ParseDriveState(content, state);
+  if (!ParseDriveState(content, state)) {
+    return false;
+  }
+  if (!IsDpapiWrappedDriveState(content)) {
+    SaveDriveState(path, *state);
+  }
+  return true;
 }
 
 bool SaveDriveState(const std::string& path, const DriveState& state) {
   if (path.empty()) {
     return false;
   }
-  return WriteWholeFile(path, FormatDriveState(state));
+  const std::string formatted = FormatDriveState(state);
+  if (formatted.empty()) {
+    return false;
+  }
+  return WriteWholeFileSecure(path, formatted);
 }
 
 
@@ -1764,8 +2205,14 @@ std::mutex g_drive_session_mutex;
 std::string g_drive_access_token;
 long long g_drive_access_expires_at = 0;
 std::string g_drive_folder_id;
+std::string g_drive_folder_tag;
+std::string g_pending_folder_id;
+std::string g_pending_folder_tag;
 
 std::atomic<bool> g_drive_consent_cancel{false};
+std::atomic<bool> g_publish_abort{false};
+
+bool PublishAborted() { return g_publish_abort.load(); }
 std::atomic<long long> g_drive_consent_failed_at{0};
 
 
@@ -1868,6 +2315,7 @@ long long ReceiveSliceMillis(long long deadline_ms, long long now_ms, long long 
 }
 
 constexpr size_t kDriveConsentMaxConnections = 2;
+constexpr size_t kDriveConsentMaxStrayConnections = 16;
 
 class SocketHandle {
  public:
@@ -1921,8 +2369,10 @@ ConsentCallback WaitForConsentCallback(SOCKET listener, const std::string& expec
   ConsentCallback callback;
   const std::string waiting_page = ConsentPage("Waiting for the authorization reply. Return to AIMP.");
   size_t accepted = 0;
+  size_t answering = 0;
   for (;;) {
-    if (accepted >= kDriveConsentMaxConnections) {
+    if (answering >= kDriveConsentMaxConnections ||
+        accepted - answering >= kDriveConsentMaxStrayConnections) {
       callback.error = "timeout";
       return callback;
     }
@@ -1958,7 +2408,7 @@ ConsentCallback WaitForConsentCallback(SOCKET listener, const std::string& expec
     if (!client.valid()) {
       continue;  // the connection died before accept: no client was served
     }
-    ++accepted;  // only a socket actually accepted consumes the budget
+    ++accepted;
 
     const long long receive_ms =
         ReceiveSliceMillis(deadline_ms, NowMillis(), kDriveReceiveTimeoutMs);
@@ -2012,14 +2462,14 @@ ConsentCallback WaitForConsentCallback(SOCKET listener, const std::string& expec
     client.Reset();  // close before answering, so the browser's page is complete
 
     if (answers_this_consent) {
+      ++answering;
       callback.ok = params.error.empty();
       callback.code = params.code;
       callback.error =
           params.error.empty() ? std::string() : ConsentErrorToken(params.error);
       return callback;
     }
-    callback.error = "unexpected-request";
-    return callback;
+    continue;
   }
 }
 
@@ -2109,6 +2559,7 @@ bool RunDriveConsent(const DriveConfig& config, DriveState* state, std::string* 
   DriveState consented;
   consented.refresh_token = grant.refresh_token;
   consented.folder_id = state->folder_id;  // a re-consent keeps the known folder
+  consented.folder_tag = state->folder_tag;
   if (!SaveDriveState(config.state_path, consented)) {
     EmitLog("local-cover drive auth=consented state=unwritten");
   } else {
@@ -2169,55 +2620,194 @@ bool DriveAccessToken(const DriveConfig& config, std::string* token, std::string
   return true;
 }
 
-bool SaveDriveFolderId(const DriveConfig& config, const std::string& folder_id) {
+bool SaveDriveFolderId(const DriveConfig& config, const std::string& folder_id,
+                       const std::string& folder_tag) {
   DriveState state;
   if (!LoadDriveState(config.state_path, &state)) {
     return false;  // never write a state file without a token
   }
-  if (state.folder_id == folder_id) {
+  if (state.folder_id == folder_id && state.folder_tag == folder_tag) {
     return true;
   }
   state.folder_id = folder_id;
+  state.folder_tag = folder_tag;
   return SaveDriveState(config.state_path, state);
 }
 
+bool JsonBoolFieldIs(const std::string& text, const std::string& field, bool expected) {
+  const std::string needle = "\"" + field + "\"";
+  const size_t at = text.find(needle);
+  if (at == std::string::npos) {
+    return false;
+  }
+  size_t cursor = at + needle.size();
+  const auto skip_space = [&]() {
+    while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == '\t' ||
+                                    text[cursor] == '\r' || text[cursor] == '\n')) {
+      ++cursor;
+    }
+  };
+  skip_space();
+  if (cursor >= text.size() || text[cursor] != ':') {
+    return false;
+  }
+  ++cursor;
+  skip_space();
+  const std::string want = expected ? "true" : "false";
+  return text.compare(cursor, want.size(), want) == 0;
+}
+
+bool DriveOwnersIncludeMe(const std::string& body) {
+  const size_t owners = body.find("\"owners\"");
+  if (owners == std::string::npos) {
+    return false;
+  }
+  const size_t close = body.find(']', owners);
+  const std::string scope = close == std::string::npos ? body.substr(owners) : body.substr(owners, close - owners);
+  return JsonBoolFieldIs(scope, "me", true);
+}
+
+std::string DriveFolderTagValue(const std::string& body) {
+  const size_t at = body.find("\"appProperties\"");
+  if (at == std::string::npos) {
+    return std::string();
+  }
+  const size_t close = body.find('}', at);
+  const std::string scope = close == std::string::npos ? body.substr(at) : body.substr(at, close - at);
+  return ExtractJsonStringField(scope, kDriveFolderTagKey);
+}
+
+bool VerifyDriveFolder(const std::string& access_token, const std::string& folder_id,
+                       const std::string& folder_name, const std::string& folder_tag, std::string* reason) {
+  const std::wstring headers =
+      L"Authorization: Bearer " + Utils::ToWString(access_token) + L"\r\n";
+  const HttpResponse verify =
+      SendHttp(L"GET", L"www.googleapis.com", Utils::ToWString(BuildDriveFolderQueryForTag(folder_name)),
+               headers, std::string());
+  if (!verify.transport_ok) {
+    *reason = verify.transport_reason.empty() ? std::string("folder-verify-transport-failed")
+                                              : "folder-verify-" + verify.transport_reason;
+    return false;
+  }
+  if (verify.status != 200) {
+    *reason = "folder-verify-http-" + std::to_string(verify.status);
+    return false;
+  }
+  const size_t files = verify.body.find("\"files\"");
+  const std::string scope = files == std::string::npos ? verify.body : verify.body.substr(files);
+  if (FirstDriveFileId(verify.body) != folder_id ||
+      ExtractJsonStringField(scope, "name") != folder_name ||
+      ExtractJsonStringField(scope, "mimeType") != "application/vnd.google-apps.folder" ||
+      JsonBoolFieldIs(scope, "trashed", true) || !DriveOwnersIncludeMe(scope) ||
+      DriveFolderTagValue(scope) != folder_tag) {
+    *reason = "folder-unverified";
+    return false;
+  }
+  return true;
+}
+bool VerifyDriveFolderById(const std::string& access_token, const std::string& folder_id,
+                           const std::string& folder_name, const std::string& folder_tag, std::string* reason) {
+  const std::wstring headers =
+      L"Authorization: Bearer " + Utils::ToWString(access_token) + L"\r\n";
+  const std::wstring path = L"/drive/v3/files/" + Utils::ToWString(folder_id) +
+                            L"?fields=id,name,mimeType,trashed,owners,appProperties";
+  const HttpResponse verify = SendHttp(L"GET", L"www.googleapis.com", path, headers, std::string());
+  if (!verify.transport_ok) {
+    *reason = verify.transport_reason.empty() ? std::string("folder-verify-transport-failed")
+                                              : "folder-verify-" + verify.transport_reason;
+    return false;
+  }
+  if (verify.status != 200) {
+    *reason = "folder-verify-http-" + std::to_string(verify.status);
+    return false;
+  }
+  if (ExtractJsonStringField(verify.body, "id") != folder_id ||
+      ExtractJsonStringField(verify.body, "name") != folder_name ||
+      ExtractJsonStringField(verify.body, "mimeType") != "application/vnd.google-apps.folder" ||
+      JsonBoolFieldIs(verify.body, "trashed", true) || !DriveOwnersIncludeMe(verify.body) ||
+      DriveFolderTagValue(verify.body) != folder_tag) {
+    *reason = "folder-unverified";
+    return false;
+  }
+  return true;
+}
+
+bool VerifyDriveFolderByIdWithRetry(const std::string& access_token, const std::string& folder_id,
+                                    const std::string& folder_name, const std::string& folder_tag,
+                                    std::string* reason) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (PublishAborted()) {
+      *reason = "aborted";
+      return false;
+    }
+    if (VerifyDriveFolderById(access_token, folder_id, folder_name, folder_tag, reason)) {
+      return true;
+    }
+    if (attempt == 2) {
+      return false;
+    }
+    Sleep(static_cast<DWORD>(250 << attempt));
+  }
+  return false;
+}
 bool EnsureDriveFolder(const DriveConfig& config, const std::string& access_token,
                        std::string* folder_id, std::string* reason) {
   {
     std::lock_guard<std::mutex> lock(g_drive_session_mutex);
-    if (LooksLikeDriveFileId(g_drive_folder_id)) {
+    if (LooksLikeDriveFileId(g_drive_folder_id) && !g_drive_folder_tag.empty()) {
       *folder_id = g_drive_folder_id;
       return true;
     }
   }
   DriveState state;
-  if (LoadDriveState(config.state_path, &state) && LooksLikeDriveFileId(state.folder_id)) {
-    std::lock_guard<std::mutex> lock(g_drive_session_mutex);
-    g_drive_folder_id = state.folder_id;
-    *folder_id = state.folder_id;
-    return true;
+  if (LoadDriveState(config.state_path, &state) && LooksLikeDriveFileId(state.folder_id) &&
+      !state.folder_tag.empty()) {
+    if (VerifyDriveFolder(access_token, state.folder_id,
+                          std::string(kDriveFolderName) + "-" + state.folder_tag, state.folder_tag, reason)) {
+      std::lock_guard<std::mutex> lock(g_drive_session_mutex);
+      g_drive_folder_id = state.folder_id;
+      g_drive_folder_tag = state.folder_tag;
+      *folder_id = state.folder_id;
+      return true;
+    }
+    if (*reason != "folder-unverified") {
+      return false;
+    }
   }
 
   const std::wstring headers =
       L"Authorization: Bearer " + Utils::ToWString(access_token) + L"\r\n";
-  const HttpResponse list =
-      SendHttp(L"GET", L"www.googleapis.com", Utils::ToWString(BuildDriveFolderQuery()), headers,
-               std::string());
-  if (!list.transport_ok) {
-    *reason = list.transport_reason.empty() ? std::string("folder-transport-failed")
-                                            : "folder-" + list.transport_reason;
-    return false;
+  std::string id;
+  std::string folder_tag;
+  {
+    std::string pending_id;
+    std::string pending_tag;
+    {
+      std::lock_guard<std::mutex> lock(g_drive_session_mutex);
+      pending_id = g_pending_folder_id;
+      pending_tag = g_pending_folder_tag;
+    }
+    if (LooksLikeDriveFileId(pending_id) && !pending_tag.empty()) {
+      if (VerifyDriveFolderByIdWithRetry(access_token, pending_id,
+                                         std::string(kDriveFolderName) + "-" + pending_tag, pending_tag, reason)) {
+        id = pending_id;
+        folder_tag = pending_tag;
+      } else if (*reason == "folder-unverified") {
+        std::lock_guard<std::mutex> lock(g_drive_session_mutex);
+        g_pending_folder_id.clear();
+        g_pending_folder_tag.clear();
+      } else {
+        return false;
+      }
+    }
   }
-  if (list.status != 200) {
-    *reason = "folder-http-" + std::to_string(list.status);
-    return false;
-  }
-
-  std::string id = FirstDriveFileId(list.body);
   if (id.empty()) {
+    folder_tag = RandomToken(12);
+    const std::string folder_name = std::string(kDriveFolderName) + "-" + folder_tag;
     const HttpResponse created =
         SendHttp(L"POST", L"www.googleapis.com", L"/drive/v3/files?fields=id",
-                 headers + L"Content-Type: application/json\r\n", BuildDriveFolderMetadata());
+                 headers + L"Content-Type: application/json\r\n",
+                 BuildDriveFolderMetadataForTag(folder_name, folder_tag));
     if (!created.transport_ok) {
       *reason = created.transport_reason.empty() ? std::string("folder-create-transport-failed")
                                                  : "folder-create-" + created.transport_reason;
@@ -2230,6 +2820,14 @@ bool EnsureDriveFolder(const DriveConfig& config, const std::string& access_toke
     id = ExtractJsonStringField(created.body, "id");
     if (!LooksLikeDriveFileId(id)) {
       *reason = "folder-create-unexpected-body";
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_drive_session_mutex);
+      g_pending_folder_id = id;
+      g_pending_folder_tag = folder_tag;
+    }
+    if (!VerifyDriveFolderByIdWithRetry(access_token, id, folder_name, folder_tag, reason)) {
       return false;
     }
   }
@@ -2264,10 +2862,13 @@ bool EnsureDriveFolder(const DriveConfig& config, const std::string& access_toke
             std::to_string(permission.status));
   }
 
-  SaveDriveFolderId(config, id);  // best effort: the memory cache survives the session
+  SaveDriveFolderId(config, id, folder_tag);  // best effort: the memory cache survives the session
   {
     std::lock_guard<std::mutex> lock(g_drive_session_mutex);
     g_drive_folder_id = id;
+    g_drive_folder_tag = folder_tag;
+    g_pending_folder_id.clear();
+    g_pending_folder_tag.clear();
   }
   *folder_id = id;
   return true;
@@ -2430,13 +3031,17 @@ HostOutcome TryUploadHost(const UploadHost& upload_host, const PreparedImage& pr
   HostOutcome outcome;
   UploadAttempt attempt = AttemptHostUpload(upload_host, prepared);
   outcome.attempts = 1;
-  if (attempt.transport_failure) {
+  if (attempt.transport_failure && !PublishAborted()) {
     Sleep(kRetryBackoffMs);
-    attempt = AttemptHostUpload(upload_host, prepared);
-    outcome.attempts = 2;
+    if (!PublishAborted()) {
+      attempt = AttemptHostUpload(upload_host, prepared);
+      outcome.attempts = 2;
+    }
   }
   outcome.result = attempt.result;
-  if (outcome.result.ok) {
+  if (outcome.result.ok && PublishAborted()) {
+    outcome.result = Failure("aborted");
+  } else if (outcome.result.ok) {
     const HealthCheck health = HealthCheckUrl(outcome.result.url);
     if (!health.ok) {
       outcome.result = Failure(health.reason);
@@ -2501,6 +3106,11 @@ HostOutcome UpgradeCachedUrl(const PreparedImage& prepared) {
   HostOutcome outcome;
   outcome.result = Failure("no-permanent-host");
   for (size_t i = 0; i < order.size(); ++i) {
+    if (PublishAborted()) {
+      outcome.result = Failure("aborted");
+      outcome.result.host = "drive.google.com";
+      return outcome;
+    }
     outcome = TryDriveUpload(prepared);
     if (outcome.result.ok) {
       return outcome;
@@ -2587,6 +3197,7 @@ void SetLogger(void (*logger)(const std::string& line)) {
 }
 
 void Configure(const std::string& cache_path) {
+  g_publish_abort.store(false);
   std::lock_guard<std::mutex> lock(g_cache_mutex);
   g_cache_path = cache_path;
   g_cache.clear();
@@ -2618,11 +3229,15 @@ void LogHostConfiguration() {
 void ConfigureDrive(const std::string& client_id, const std::string& client_secret,
                     const std::string& state_path) {
   g_drive_consent_cancel.store(false);
+  g_publish_abort.store(false);
   {
     std::lock_guard<std::mutex> session(g_drive_session_mutex);
     g_drive_access_token.clear();
     g_drive_access_expires_at = 0;
     g_drive_folder_id.clear();
+    g_drive_folder_tag.clear();
+    g_pending_folder_id.clear();
+    g_pending_folder_tag.clear();
   }
   g_drive_consent_failed_at.store(0);
   std::lock_guard<std::mutex> lock(g_host_mutex);
@@ -2631,14 +3246,41 @@ void ConfigureDrive(const std::string& client_id, const std::string& client_secr
   g_drive_state_path = state_path;
 }
 
-void CancelDriveConsent() { g_drive_consent_cancel.store(true); }
+void CancelDriveConsent() {
+  g_drive_consent_cancel.store(true);
+  g_publish_abort.store(true);
+}
 
 Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime) {
+  return Publish(image_bytes, mime, PreparedArt{});
+}
+
+Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime,
+               PreparedArt prepared_art) {
   try {
-    if (image_bytes.empty()) {
+    if (prepared_art.bytes.empty() && image_bytes.empty()) {
       return Failure("empty-image");
     }
-    const PreparedImage prepared = PrepareImageForUpload(image_bytes, mime);
+    if (PublishAborted()) {
+      Result aborted = Failure("aborted");
+      aborted.detail = "attempts=0 host=aborted";
+      return aborted;
+    }
+    std::vector<unsigned char> source;
+    if (!prepared_art.bytes.empty()) {
+      source = std::move(prepared_art.bytes);
+    } else {
+      source = image_bytes;
+    }
+    const bool has_art =
+        prepared_art.width > 0 || prepared_art.height > 0 || !prepared_art.sha256Hex.empty();
+    const PreparedImage prepared =
+        PrepareImageForUploadImpl(std::move(source), mime, has_art ? &prepared_art : nullptr);
+    if (prepared.pixel_cap_exceeded) {
+      Result rejected = Failure("image-too-many-pixels");
+      rejected.detail = prepared.note;
+      return rejected;
+    }
     const std::string key = UploadCacheKey(prepared);
     const long long now = static_cast<long long>(std::time(nullptr));
     Result cached;
@@ -2654,6 +3296,11 @@ Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime) 
         return cached;
       }
       if (action == CachedUrlAction::kUpgradeToPermanent) {
+        if (PublishAborted()) {
+          Result aborted = Failure("aborted");
+          aborted.detail = prepared.note + " key=" + key + " attempts=0 host=aborted";
+          return aborted;
+        }
         const HostOutcome upgrade = UpgradeCachedUrl(prepared);
         if (upgrade.result.ok) {
           Result result = upgrade.result;
@@ -2670,6 +3317,11 @@ Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime) 
         EmitLog("local-cover cache-upgrade-skipped key=" + key +
                 " reason=no-permanent-host policy=" + CurrentPolicyName());
       }
+      if (PublishAborted()) {
+        Result aborted = Failure("aborted");
+        aborted.detail = prepared.note + " key=" + key + " attempts=0 host=aborted";
+        return aborted;
+      }
       const HealthCheck health = HealthCheckUrl(cached.url);
       if (health.ok) {
         cached.detail = prepared.note + " key=" + key + " cache=hit-revalidated";
@@ -2683,6 +3335,12 @@ Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime) 
     Result result;
     int total_attempts = 0;
     for (size_t i = 0; i < hosts.size(); ++i) {
+      if (PublishAborted()) {
+        Result aborted = Failure("aborted");
+        aborted.detail = prepared.note + " key=" + key + " attempts=" +
+                         std::to_string(total_attempts) + " host=aborted";
+        return aborted;
+      }
       const HostOutcome outcome = TryUploadHostGuarded(hosts[i], prepared);
       total_attempts += outcome.attempts;
       if (!outcome.result.ok && hosts[i].shape == UploadShape::kDrive) {
@@ -2694,6 +3352,12 @@ Result Publish(const std::vector<unsigned char>& image_bytes, const char* mime) 
         break;
       }
       result = outcome.result;  // last failure names the final host
+    }
+    if (!result.ok && PublishAborted()) {
+      Result aborted = Failure("aborted");
+      aborted.detail = prepared.note + " key=" + key + " attempts=" +
+                       std::to_string(total_attempts) + " host=aborted";
+      return aborted;
     }
     if (result.ok) {
       LogHostSuccess(result);

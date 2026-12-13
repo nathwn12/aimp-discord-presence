@@ -30,6 +30,8 @@
 
 namespace {
 
+constexpr DWORD kMaxArtBytes = 20 * 1024 * 1024;
+
 struct ReceiveContext {
   LocalArt::Result result;
   bool want_bytes = false;
@@ -111,7 +113,7 @@ void CALLBACK OnReceive(IAIMPImage* /*image*/, IAIMPImageContainer* container,
 
   byte* data = container->GetData();
   const DWORD size = container->GetDataSize();
-  if (data == nullptr || size == 0) {
+  if (data == nullptr || size == 0 || size > kMaxArtBytes) {
     return;
   }
 
@@ -173,6 +175,7 @@ namespace LocalArt {
 
 std::wstring PickBestSidecarName(const std::vector<std::wstring>& names) {
   std::wstring best;
+  std::wstring best_lower;
   int best_priority = -1;
 
   for (const std::wstring& name : names) {
@@ -192,8 +195,9 @@ std::wstring PickBestSidecarName(const std::vector<std::wstring>& names) {
       continue;
     }
     if (best_priority < 0 || priority < best_priority ||
-        (priority == best_priority && lower < LowerAscii(best))) {
+        (priority == best_priority && lower < best_lower)) {
       best = name;
+      best_lower = lower;
       best_priority = priority;
     }
   }
@@ -205,26 +209,29 @@ std::wstring FindSidecarName(const std::wstring& directory) {
     return std::wstring();
   }
 
-  std::wstring pattern = directory;
-  if (pattern.back() != L'\\' && pattern.back() != L'/') {
-    pattern += L'\\';
-  }
-  pattern += L'*';
-
-  WIN32_FIND_DATAW data = {};
-  HANDLE handle = FindFirstFileW(pattern.c_str(), &data);
-  if (handle == INVALID_HANDLE_VALUE) {
-    return std::wstring();
+  std::wstring prefix = directory;
+  if (prefix.back() != L'\\' && prefix.back() != L'/') {
+    prefix += L'\\';
   }
 
+  static const wchar_t* const kPatterns[] = {L"cover.*", L"folder.*",
+                                             L"front.*", L"album.*",
+                                             L"albumart*.*"};
   std::vector<std::wstring> names;
-  do {
-    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-      names.push_back(data.cFileName);
+  for (const wchar_t* suffix : kPatterns) {
+    const std::wstring pattern = prefix + suffix;
+    WIN32_FIND_DATAW data = {};
+    HANDLE handle = FindFirstFileW(pattern.c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE) {
+      continue;
     }
-  } while (FindNextFileW(handle, &data) != FALSE);
-
-  FindClose(handle);
+    do {
+      if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        names.push_back(data.cFileName);
+      }
+    } while (FindNextFileW(handle, &data) != FALSE);
+    FindClose(handle);
+  }
   return PickBestSidecarName(names);
 }
 
@@ -297,7 +304,7 @@ Result LoadSidecarBytes(const std::wstring& path) {
 
   LARGE_INTEGER length = {};
   if (GetFileSizeEx(file, &length) && length.QuadPart > 0 &&
-      length.QuadPart <= 0x7FFFFFFF) {
+      length.QuadPart <= kMaxArtBytes) {
     const DWORD size = static_cast<DWORD>(length.QuadPart);
     std::vector<unsigned char> bytes(size);
     DWORD read = 0;
