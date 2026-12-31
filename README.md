@@ -5,13 +5,13 @@
 
 [![CI](https://github.com/nathwn12/aimp-discord-presence/actions/workflows/cmake-single-platform.yml/badge.svg)](https://github.com/nathwn12/aimp-discord-presence/actions/workflows/cmake-single-platform.yml)
 
-Shows what AIMP is playing — artist, track and matched album art — as a Discord Rich Presence.
+**Shows what AIMP is playing — artist, track and matched album art — as a Discord Rich Presence.**
 
 ![Presence preview](docs/preview/presence-preview.png)
 
-## Install
+## Quick Start
 
-1. Download `aimp_discordPresence.dll` from the [Releases page](https://github.com/nathwn12/aimp-discord-presence/releases) (always the fixed `aimp-discord-presence` release), or build it yourself — see [docs/BUILDING.md](docs/BUILDING.md).
+1. Download `aimp_discordPresence.dll` from the [Releases page](https://github.com/nathwn12/aimp-discord-presence/releases) (always the fixed `aimp-discord-presence` release), or build it yourself — see [Build](#build) below.
 2. Put the DLL in AIMP's plugin folder (`<AIMP install dir>\Plugins\aimp_discordPresence\`) or use **Settings ▸ Plugins ▸ Install**.
 3. Enable the plugin in **Settings ▸ Plugins**, restart AIMP, and play a track.
 
